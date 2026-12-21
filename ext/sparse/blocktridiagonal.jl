@@ -111,10 +111,17 @@ end
     end
 end
 
+@inline function _norminf3(A)
+    return maximum(i -> abs(A[1][i]) + abs(A[2][i]) + abs(A[3][i]), 1:3)
+end
+
 function _chain_shift!(C, values, σ, τ)
     slots = C.plan.slots
     n = length(C.pinv)
     limit = inv(cbrt(eps(Float64)))
+    # Bound growth across the two solves together. In particular the
+    # position correction multiplies an already amplified velocity by q.
+    qmax = posmax = lowermax = uppermax = 1.0
     @inbounds for i in 1:n
         d = ntuple(k -> σ + _entry(values, slots[19, k, i], τ), Val(3))
         e = ntuple(k -> _entry(values, slots[20, k, i], τ), Val(3))
@@ -122,15 +129,16 @@ function _chain_shift!(C, values, σ, τ)
         maximum(abs, p) * max(maximum(abs, d), maximum(abs, e)) < limit || return false
         C.pinv[i] = p
         C.q[i] = map(*, p, e)
+        qmax = max(qmax, maximum(abs, C.q[i]))
     end
     @inbounds for i in 1:n
         D, scale = _chain_band!(C, values, i, 2, σ, τ)
-        _maxabs(C.position[2, i]) < limit || return false
+        posmax = max(posmax, _norminf3(C.position[2, i]))
         if i > 1
             L, _ = _chain_band!(C, values, i, 1, σ, τ)
-            _maxabs(C.position[1, i]) < limit || return false
+            posmax = max(posmax, _norminf3(C.position[1, i]))
             C.lower[i] = _mm(L, C.inverse[i - 1])
-            _maxabs(C.lower[i]) < limit || return false
+            lowermax = max(lowermax, _norminf3(C.lower[i]))
             D = map(_vsub, D, _mm(L, C.upper[i - 1]))
         end
         # Reject nearly singular Schur complements and excessive growth.
@@ -140,10 +148,11 @@ function _chain_shift!(C, values, σ, τ)
         C.inverse[i] = B
         if i < n
             U, _ = _chain_band!(C, values, i, 3, σ, τ)
-            _maxabs(C.position[3, i]) < limit || return false
+            posmax = max(posmax, _norminf3(C.position[3, i]))
             C.upper[i] = _mm(B, U)
-            _maxabs(C.upper[i]) < limit || return false
+            uppermax = max(uppermax, _norminf3(C.upper[i]))
         end
+        qmax * posmax * lowermax * uppermax < limit || return false
     end
     return true
 end

@@ -292,3 +292,23 @@ end
         @test all(isone, data[2:2:end])
     end
 end
+
+@testset "chain growth across both back substitutions" begin
+    J = chain_matrix(24)
+    nonzeros(J) .*= 1.0e-8
+    for i in 1:6:144, k in 0:2
+        J[i + k, i + k + 3] = 1.0
+        J[i + k + 3, i + k + 3] = 1.0
+        neighbor = i == 1 ? 6 : i == 7 ? -6 : 0
+        J[i + k + 3, i + k + neighbor] = 1.0
+    end
+    b = sin.(1.0:144)
+    F = lhl(J)
+    for σ in (1.0e-5, 2.0)
+        A = σ * I + J
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F) && F.chain_active == (σ == 2.0)
+        @test bwd(A, F \ b, b) < 1.0e-10
+        @test A * (F \ [b 2b]) ≈ [b 2b]
+    end
+end
