@@ -564,6 +564,12 @@ end
 function _ldiv_multi_perm!(P::Matrix{TG}, F::SparseLHLFactorization{T, TG}, m::Int) where {T, TG}
     sym = F.sym
     n = sym.n
+    if F.chain_active
+        for j in 1:m
+            _chain_solve!(view(P, :, j), F.chain)
+        end
+        return P
+    end
     W = F.mwork
     @inbounds for k in sym.nblocks:-1:1
         if sym.kind[k] == KIND_LU

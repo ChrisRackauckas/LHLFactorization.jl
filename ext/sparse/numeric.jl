@@ -74,6 +74,8 @@ mutable struct SparseLHLFactorization{T, TG, WS, SH, KF} <: LinearAlgebra.Factor
     epoch::Base.RefValue{Int}  # the reduction's generation, shared by factorizations on one reduction (0: none)
     luepoch::Int               # the generation the LU blocks' pivot sequences belong to
     shifted::Bool
+    chain::Union{Nothing, _ChainFactors}
+    chain_active::Bool
 end
 _isreduced(F::SparseLHLFactorization) = F.epoch[] > 0
 
@@ -156,7 +158,7 @@ function SparseLHLFactorization(J::SparseMatrixCSC{T}, sym::SparseLHLSymbolic; s
         zeros(T, length(sym.offmap)), zeros(TG, n), zeros(TG, n), zeros(TG, maxsmall + 4),
         Matrix{TG}(undef, 0, 0), Matrix{TG}(undef, 0, 0),
         zeros(TG, 4 * max(maxsmall, sym.maxbig) + 8), Matrix{TG}(undef, 0, 0),
-        thread, sworks, bigAs, schunks, rchunks, zero(TG), zero(TG), 0, Ref(0), 0, false
+        thread, sworks, bigAs, schunks, rchunks, zero(TG), zero(TG), 0, Ref(0), 0, false, _chain_factors(sym.chain, TG), false
     )
 end
 
@@ -194,7 +196,7 @@ function SparseLHLFactorization(F::SparseLHLFactorization{T}; shift::Type{TG} = 
         F.offx, zeros(TG, n), zeros(TG, n), zeros(TG, length(F.swork)),
         Matrix{TG}(undef, 0, 0), Matrix{TG}(undef, 0, 0),
         zeros(TG, length(F.mwork)), Matrix{TG}(undef, 0, 0),
-        F.thread, sworks, F.bigAs, copy(F.shift_chunks), copy(F.reduce_chunks), zero(TG), zero(TG), 0, F.epoch, 0, false
+        F.thread, sworks, F.bigAs, copy(F.shift_chunks), copy(F.reduce_chunks), zero(TG), zero(TG), 0, F.epoch, 0, false, _chain_factors(sym.chain, TG), false
     )
 end
 
@@ -281,6 +283,7 @@ function slhl_reduce!(F::SparseLHLFactorization{T}, J::SparseMatrixCSC) where {T
     # at its next shift (see slhl_shift!), and this one's current shift is void
     F.epoch[] += 1
     F.shifted = false
+    F.chain_active = false
     return F
 end
 
@@ -493,6 +496,13 @@ end
 function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) where {T, TG}
     sym = F.sym
     base = F.luvals[l]
+    if F.chain !== nothing
+        F.chain_active = _chain_shift!(F.chain, base, σ, τ)
+        if F.chain_active
+            F.lufactored[l] = false
+            return 0
+        end
+    end
     w = F.luwork[l]
     K = F.lu[l]
     dg = sym.ludiag[l]
@@ -607,6 +617,7 @@ function _ldiv_same!(x::AbstractVector, F::SparseLHLFactorization{T, TG}) where 
     length(x) == n || throw(DimensionMismatch("x has length $(length(x)), the factorization is $(n)×$(n)"))
     # One block: the SCC order is the identity, the block kernel works on x in place.
     if sym.nblocks == 1
+        F.chain_active && return _chain_solve!(x, F.chain)
         _block_solve!(F, 1, x)
         return x
     end
