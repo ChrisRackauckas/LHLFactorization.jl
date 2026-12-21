@@ -172,3 +172,162 @@ end
     Jf = btf_matrix([3, 5, 1, 20, 40]; T = Float32)
     check(Jf, lhl(Jf; kernel = :lhl); tol = 1.0e-4)
 end
+
+# Three positions and three velocities per node. The kinematic rows omit
+# the diagonal, so the CSC map must also handle inserted shift entries.
+function chain_matrix(m)
+    rng = MersenneTwister(32)
+    J = spzeros(6m, 6m)
+    for i in 0:(m - 1), r in 1:3
+        J[6i + r, 6i + r + 3] = 1.0
+        for j in max(0, i - 1):min(m - 1, i + 1), c in 1:6
+            J[6i + r + 3, 6j + c] = 0.02 * randn(rng) - (i == j && c == r)
+        end
+    end
+    return J
+end
+
+@testset "block-tridiagonal mechanical chains" begin
+    m = 24
+    J = chain_matrix(m)
+    p = vec(permutedims(reshape(1:(6m), 6, m)))
+    B = randn(6m, 3)
+    b = complex.(B[:, 1], B[:, 2])
+    E = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
+    for A in (J, SparseMatrixCSC{Float64, Int32}(J[p, p]))
+        F = lhl(A; lhl_max = 24)
+        @test F.chain !== nothing
+        check(A, F; shifts = ((-20.0, 1.0), (2.0, -0.1), (2.0, 0.0)))
+        @test F.chain_active
+        lhl_shift!(F, 2.0, -0.1)
+        W = 2I - 0.1A
+        @test W * (F \ B) ≈ B
+        @test W * (F \ b) ≈ b
+        G = E.SparseLHLFactorization(F)
+        lhl_shift!(G, -1.0, 0.2)
+        @test G.chain_active && G.chain !== F.chain
+        @test (0.2A - I) * (G \ B) ≈ B
+        @test W * (F \ B) ≈ B
+        H = E.SparseLHLFactorization(F; shift = ComplexF64)
+        lhl_shift!(H, 2.0im, 1.0)
+        @test H.chain === nothing
+        @test (2.0im * I + A) * (H \ b) ≈ b
+
+        # A zero position pivot needs pivoting even though A is invertible.
+        for σ in (0.0, 1.0e-14)
+            lhl_shift!(F, σ, 1.0)
+            @test !F.chain_active && issuccess(F)
+            @test (σ * I + A) * (F \ B) ≈ B
+        end
+        lhl_shift!(F, 1.0e110, 1.0e109)
+        @test F.chain_active
+        @test (1.0e110 * I + 1.0e109A) * (F \ B) ≈ B
+
+        Z = copy(A)
+        fill!(nonzeros(Z), 0.0)
+        lhl!(F, Z)
+        lhl_shift!(F, 0.0, 1.0)
+        @test !issuccess(F) && !F.chain_active
+        lhl!(F, A)
+        lhl_shift!(F, 2.0, -0.1)
+        @test F.chain_active
+        @test W * (F \ B) ≈ B
+    end
+    # The first reduced velocity block is singular, but it couples to its
+    # neighbor. The next update uses the same pattern and safe pivots.
+    A = copy(J)
+    fill!(nonzeros(A), 0.0)
+    for k in 1:3
+        A[k, k + 3] = A[k + 3, k] = 1.0
+        A[k + 3, k + 9] = A[k + 9, k + 3] = 1.0
+    end
+    F = lhl(A; lhl_max = 24)
+    lhl_shift!(F, 1.0, 1.0)
+    @test !F.chain_active && issuccess(F)
+    @test (I + A) * (F \ B) ≈ B
+    lhl!(F, J)
+    lhl_shift!(F, 1.0, 1.0)
+    @test F.chain_active
+    @test (I + J) * (F \ B) ≈ B
+    @test lhl(J; kernel = :lu).chain === nothing
+    @test lhl(Float32.(J); lhl_max = 24).chain === nothing
+    for (r, c) in ((4, 6m), (1, 5))
+        A = copy(J)
+        A[r, c] = 1.0
+        @test lhl(A; lhl_max = 24).chain === nothing
+    end
+end
+
+@testset "chain pivot accuracy and strided fallback" begin
+    # The first reduced block is nearly rank one. Coupling to the second
+    # node keeps the complete system well conditioned.
+    J = chain_matrix(24)
+    nonzeros(J) .*= 1.0e-8
+    for i in 1:6:144, j in 0:2
+        J[i + j, i + j + 3] = 1.0
+    end
+    for k in 1:3
+        J[k + 3, k + 9] = J[k + 9, k + 3] = 1.0
+        for j in 1:3
+            J[k + 3, j + 3] = j == k ? 5.0e-6 : 1.0
+        end
+    end
+    A = I + J
+    b = zeros(144)
+    b[4:6] .= (1.0, 2.0, 3.0)
+    F = lhl(J)
+    lhl_shift!(F, 1.0, 1.0)
+    @test issuccess(F) && !F.chain_active
+    @test bwd(A, F \ b, b) < 1.0e-10
+    @test A * (F \ [b 2b]) ≈ [b 2b]
+    J = chain_matrix(24)
+    lhl!(F, J)
+    data = ones(288)
+    x = view(data, 1:2:288)
+    for σ in (2.0, 0.0, 2.0)
+        lhl_shift!(F, σ, 1.0)
+        @test F.chain_active == !iszero(σ)
+        lhl_ldiv!(copyto!(x, b), F)
+        @test bwd(σ * I + J, x, b) < 1.0e-10
+        @test all(isone, data[2:2:end])
+    end
+end
+
+@testset "chain growth across both back substitutions" begin
+    J = chain_matrix(24)
+    nonzeros(J) .*= 1.0e-8
+    for i in 1:6:144, k in 0:2
+        J[i + k, i + k + 3] = 1.0
+        J[i + k + 3, i + k + 3] = 1.0
+        neighbor = i == 1 ? 6 : i == 7 ? -6 : 0
+        J[i + k + 3, i + k + neighbor] = 1.0
+    end
+    b = sin.(1.0:144)
+    F = lhl(J)
+    for σ in (1.0e-5, 2.0)
+        A = σ * I + J
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F) && F.chain_active == (σ == 2.0)
+        @test bwd(A, F \ b, b) < 1.0e-10
+        @test A * (F \ [b 2b]) ≈ [b 2b]
+    end
+end
+
+@testset "chain fallbacks choose fresh pivots" begin
+    J = chain_matrix(24)
+    for j in 4:6:144, k in 0:2, i in max(4, j - 6):6:min(142, j + 6), l in 0:2
+        J[i + l, j + k] = 0.0
+    end
+    J = J - I
+    F = lhl(J)
+    b = sin.(1.0:144)
+    # A shift too small for block elimination can still be well conditioned.
+    # Check the first solution after each shift, before a retry can repair it.
+    for σ in (1.0, 3.0, 1.002, 1.0000000001)
+        lhl_shift!(F, σ, 1.0)
+        A = σ * I + J
+        @test issuccess(F)
+        @test bwd(A, F \ b, b) < 1.0e-10
+        @test A * (F \ [b 2b]) ≈ [b 2b]
+    end
+end

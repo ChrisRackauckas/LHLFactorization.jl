@@ -2,8 +2,8 @@
     LHLFactorizationSparseExt
 
 Sparse LHL: solve a family of shifted systems `(σI + τJ) x = b` for a **sparse** `J`.  A
-Hessenberg similarity fills in an irreducible sparse block, so the only sparsity the LHL
-reduction can exploit is *reducibility* — the block triangular form KLU is built around.
+Hessenberg similarity fills in an irreducible sparse block, so the sparse solver first
+looks for the block triangular form KLU is built around.
 This extension therefore:
 
  1. takes the symmetric block triangular form of `J` (strongly connected components of its
@@ -13,7 +13,7 @@ This extension therefore:
  2. reduces each irreducible diagonal block once with the dense LHL kernels of this package
     (packed small-block storage, or an [`LHLWorkspace`](@ref) above `small_max`), or — where a
     cost model finds it cheaper — factors it with a sparse LU ([PureKLU](https://github.com/SciML/PureKLU.jl))
-    refactored per shift,
+    refactored per shift, with a block-tridiagonal solver for mechanical chains,
  3. keeps the off-diagonal blocks sparse and untransformed, applied in the block
     back-substitution.
 
@@ -48,6 +48,7 @@ using PureKLU: PureKLU
 # kernels.  Kept verbatim; the public entry points are bridged to the package verbs below.
 include("sparse/scc.jl")
 include("sparse/smallblock.jl")
+include("sparse/blocktridiagonal.jl")
 include("sparse/symbolic.jl")
 include("sparse/numeric.jl")
 include("sparse/multirhs.jl")
@@ -66,7 +67,9 @@ Analyze and reduce a square sparse `J` for the shifted family `(σI + τJ)`.  Fo
 [`lhl_shift!`](@ref) and [`lhl_ldiv!`](@ref).  `shift` is the element type of the shifts and
 solves (`eltype(J)` or `Complex{real(eltype(J))}`); `kernel` is `:auto` (per-block cost
 model), `:lhl` (dense LHL on every block) or `:lu` (PureKLU on every block); `thread = true`
-threads the shift and reduction over blocks.  See the extension's docstring and
+threads the shift and reduction over blocks. For a single sparse LU block, `:auto`
+also recognizes three-dimensional mechanical chains with real `Float64` shifts and
+falls back to PureKLU on unsafe pivots. See the extension's docstring and
 `slhl_analyze` for the full keyword set.
 """
 lhl(J::SparseMatrixCSC; kwargs...) = slhl(J; kwargs...)

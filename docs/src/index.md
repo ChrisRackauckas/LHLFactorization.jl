@@ -110,3 +110,20 @@ the BLAS thread count. A workspace uses its own scratch buffers during a solve, 
 concurrent solves need one workspace each.
 
 See the [API reference](api.md) for the complete workspace lifecycle.
+
+## Sparse mechanical chains
+
+With `SparseArrays` and `PureKLU` loaded, `lhl(J)` analyzes the stored pattern of a
+sparse Jacobian. When `kernel = :auto` chooses a single sparse LU block, it also
+checks for a chain of three positions and three velocities per node. The supported
+orderings group the six components by node or store one component across all
+nodes at a time. Each position row can contain only its own position and velocity.
+Velocity rows can couple to any component at the same or either adjacent node.
+
+For a real `Float64` matrix and shift, the solver eliminates the positions and
+factors the resulting block-tridiagonal velocity system with 3×3 blocks. Loading a
+shift and solving each right-hand side both take linear time in the number of nodes.
+A small pivot or excessive growth sends that shift to PureKLU. The next shift
+can use block elimination again. Use `kernel = :lu` to force PureKLU throughout.
+As with other sparse inputs, use `lhl!(F, J)` to refresh values on the same pattern
+and call `lhl(J)` again if the stored pattern changes.

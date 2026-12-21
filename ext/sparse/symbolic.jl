@@ -139,6 +139,7 @@ struct SparseLHLSymbolic
     luprealloc::Int                # PureKLU fully_preallocated: -1 auto, 0 no, 1 yes
     lurepivot::Float64             # an LU block's pivot sequence is reused only while min|U|/max|U| exceeds this
     est::Vector{BlockEstimate}
+    chain::Union{Nothing, _ChainPlan}
 end
 
 """
@@ -165,6 +166,9 @@ block triangular form (strongly connected components of `J`'s digraph, the BTF o
     [`lhl_step_ns`](@ref), [`lu_step_ns`](@ref).  A block larger than `lhl_max` is never
     given the dense kernel by `:auto` (its `O(b³)` reduction and `O(b²)` storage are what
     that would cost); `kernel = :lhl` forces it regardless.
+    For a single LU block with a mechanical chain pattern, real `Float64` shifts
+    first try block elimination. Each rejected shift uses fresh LU pivots.
+    `kernel = :lu` bypasses this specialization.
 
 `solves_per_shift` is how many right-hand sides a shift serves before the next shift, and
 `shifts_per_reduce` how many shifts a reduction serves before `J` changes: an implicit ODE
@@ -184,7 +188,7 @@ blocks).  With the heuristic (`nothing`), a block factored as sparse LU whose fi
 denser than the estimate grows its `L`/`U` once, inside the *first* shift — so the "first
 shift allocates nothing" property is exact for genuinely sparse blocks and for `:auto` (which
 sends near-dense blocks to the dense kernel), and holds from the second shift on otherwise;
-`lu_fully_preallocated = true` makes even the first shift allocation-free.  The pivot sequence of an LU block is fixed at the first shift after each reduction
+`lu_fully_preallocated = true` makes even the first shift allocation-free.  Except for chain fallback, the pivot sequence of an LU block is fixed at the first shift after each reduction
 and reused by the following shifts as long as it came from a healthy factorization: a shift
 that meets a zero pivot, or whose factors have `min|U_ii| / max|U_ii| < lu_repivot` (default
 `eps^(3/4)`, about `10⁻¹²` for `Float64` — a pivot sequence chosen on a numerically singular
@@ -380,10 +384,13 @@ function slhl_analyze(
     end
     bmapptr[ndense + 1] = length(bmap) + 1
 
+    chain = if kernel === :auto && T === Float64 && nblocks == nlu == 1
+        _chain_plan(lucolptr[1], lurowval[1])
+    end
     return SparseLHLSymbolic(
         n, nblocks, perm, iperm, R, kind, kidx, didx, nscalar, nsmall, nbig, nlu, sdiag,
         bmapptr, bmap, bpos, voff, goff, ioff, soff, vlen, glen, ilen, slen, maxbig, offp, offi, offmap,
-        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est
+        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain
     )
 end
 
