@@ -84,6 +84,17 @@ end
     return ntuple(i -> (x[i] * d, y[i] * d, z[i] * d), Val(3))
 end
 
+# The determinant can lose accuracy through cancellation even when the
+# full chain is well conditioned. The inverse acts on both sides in the
+# block sweep, so test both products before committing to this pivot.
+@inline function _near_identity(A)
+    tol = 64eps(Float64)
+    for j in 1:3, i in 1:3
+        abs(A[j][i] - (j == i)) <= tol || return false
+    end
+    return true
+end
+
 @inline _entry(values, k, τ) = iszero(k) ? 0.0 : τ * (@inbounds values[k])
 
 # For P*x + Q*v = a, substitute x = inv(P)*a - inv(P)*Q*v.
@@ -125,6 +136,7 @@ function _chain_shift!(C, values, σ, τ)
         # Reject nearly singular Schur complements and excessive growth.
         B = _inverse3(D)
         _maxabs(B) * max(scale, _maxabs(D)) < limit || return false
+        _near_identity(_mm(D, B)) && _near_identity(_mm(B, D)) || return false
         C.inverse[i] = B
         if i < n
             U, _ = _chain_band!(C, values, i, 3, σ, τ)

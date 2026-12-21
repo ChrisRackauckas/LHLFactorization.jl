@@ -257,3 +257,38 @@ end
         @test lhl(A; lhl_max = 24).chain === nothing
     end
 end
+
+@testset "chain pivot accuracy and strided fallback" begin
+    # The first reduced block is nearly rank one. Coupling to the second
+    # node keeps the complete system well conditioned.
+    J = chain_matrix(24)
+    nonzeros(J) .*= 1.0e-8
+    for i in 1:6:144, j in 0:2
+        J[i + j, i + j + 3] = 1.0
+    end
+    for k in 1:3
+        J[k + 3, k + 9] = J[k + 9, k + 3] = 1.0
+        for j in 1:3
+            J[k + 3, j + 3] = j == k ? 5.0e-6 : 1.0
+        end
+    end
+    A = I + J
+    b = zeros(144)
+    b[4:6] .= (1.0, 2.0, 3.0)
+    F = lhl(J)
+    lhl_shift!(F, 1.0, 1.0)
+    @test issuccess(F) && !F.chain_active
+    @test bwd(A, F \ b, b) < 1.0e-10
+    @test A * (F \ [b 2b]) ≈ [b 2b]
+    J = chain_matrix(24)
+    lhl!(F, J)
+    data = ones(288)
+    x = view(data, 1:2:288)
+    for σ in (2.0, 0.0, 2.0)
+        lhl_shift!(F, σ, 1.0)
+        @test F.chain_active == !iszero(σ)
+        lhl_ldiv!(copyto!(x, b), F)
+        @test bwd(σ * I + J, x, b) < 1.0e-10
+        @test all(isone, data[2:2:end])
+    end
+end

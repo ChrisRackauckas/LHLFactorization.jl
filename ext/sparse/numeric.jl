@@ -618,6 +618,11 @@ function _ldiv_same!(x::AbstractVector, F::SparseLHLFactorization{T, TG}) where 
     # One block: the SCC order is the identity, the block kernel works on x in place.
     if sym.nblocks == 1
         F.chain_active && return _chain_solve!(x, F.chain)
+        if sym.kind[1] == KIND_LU && !(x isa StridedVector && stride(x, 1) == 1)
+            # PureKLU requires contiguous storage even on fallback shifts.
+            _block_solve!(F, 1, copyto!(F.X, x))
+            return copyto!(x, F.X)
+        end
         _block_solve!(F, 1, x)
         return x
     end
