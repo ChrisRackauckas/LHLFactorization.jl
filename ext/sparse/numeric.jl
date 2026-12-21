@@ -498,10 +498,7 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     base = F.luvals[l]
     if F.chain !== nothing
         F.chain_active = _chain_shift!(F.chain, base, σ, τ)
-        if F.chain_active
-            F.lufactored[l] = false
-            return 0
-        end
+        F.chain_active && return 0
     end
     w = F.luwork[l]
     K = F.lu[l]
@@ -530,7 +527,10 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     # would happily refactor and report OK), and not one chosen on a numerically singular
     # matrix (tiny pivots, status OK) — min|U_ii| / max|U_ii| below `lurepivot` re-pivots next
     # time as well.
-    F.lufactored[l] = status == PureKLU.KLU_OK && _healthy_pivots(K, sym.lurepivot)
+    # Two rejected chain shifts may need entirely different pivots, even
+    # when the first factorization was healthy.
+    F.lufactored[l] = F.chain === nothing && status == PureKLU.KLU_OK &&
+        _healthy_pivots(K, sym.lurepivot)
     if status == PureKLU.KLU_SINGULAR
         c = Int(K.common.singular_col)
         return c >= 0 ? c + 1 : 1

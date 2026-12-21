@@ -312,3 +312,22 @@ end
         @test A * (F \ [b 2b]) ≈ [b 2b]
     end
 end
+
+@testset "chain fallbacks choose fresh pivots" begin
+    J = chain_matrix(24)
+    for j in 4:6:144, k in 0:2, i in max(4, j - 6):6:min(142, j + 6), l in 0:2
+        J[i + l, j + k] = 0.0
+    end
+    J = J - I
+    F = lhl(J)
+    b = sin.(1.0:144)
+    # A shift too small for block elimination can still be well conditioned.
+    # Check the first solution after each shift, before a retry can repair it.
+    for σ in (1.0, 3.0, 1.002, 1.0000000001)
+        lhl_shift!(F, σ, 1.0)
+        A = σ * I + J
+        @test issuccess(F)
+        @test bwd(A, F \ b, b) < 1.0e-10
+        @test A * (F \ [b 2b]) ≈ [b 2b]
+    end
+end
