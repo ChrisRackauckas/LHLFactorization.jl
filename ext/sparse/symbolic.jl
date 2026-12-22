@@ -166,7 +166,7 @@ block triangular form (strongly connected components of `J`'s digraph, the BTF o
     [`lhl_step_ns`](@ref), [`lu_step_ns`](@ref).  A block larger than `lhl_max` is never
     given the dense kernel by `:auto` (its `O(b³)` reduction and `O(b²)` storage are what
     that would cost); `kernel = :lhl` forces it regardless.
-    For a single LU block with a mechanical chain pattern, real `Float64` shifts
+    For a single LU block with a chain of paired variables, real `Float64` shifts
     first try block elimination. Each rejected shift uses fresh LU pivots.
     `kernel = :lu` bypasses this specialization.
 

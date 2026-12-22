@@ -1,25 +1,24 @@
-# A mechanical chain has three positions and three velocities per node.
-# The position equations couple each coordinate only to its own velocity;
-# the remaining rows may couple to every variable of either neighbor.
-const _Vec3 = NTuple{3, Float64}
-const _Mat3 = NTuple{3, _Vec3}  # columns
+# Each cell has N local variables paired with N coupled variables. Eliminating
+# the first group leaves a block-tridiagonal system with blocks of order N.
+const _Vec{N} = NTuple{N, Float64}
+const _Mat{N} = NTuple{N, _Vec{N}}
 
 struct _ChainPlan
     step::Int
     stride::Int
     slots::Array{Int, 3}
+    pair::Array{Int, 3}
 end
 
-# Validate the stored graph before allocating slots. Most inputs fail early.
-@inline _node(k, m, byfield) = byfield ? reverse(fldmod1(k, m)) : fldmod1(k, 6)
+@inline _node(k, m, d, byfield) = byfield ? reverse(fldmod1(k, m)) : fldmod1(k, 2d)
 
-function _chain_layout(cp, rows, m, byfield)
-    for col in 1:(6m)
-        j, c = _node(col, m, byfield)
+function _chain_layout(cp, rows, m, d, byfield)
+    for col in 1:(2d * m)
+        j, c = _node(col, m, d, byfield)
         for p in cp[col]:(cp[col + 1] - 1)
-            i, r = _node(rows[p], m, byfield)
+            i, r = _node(rows[p], m, d, byfield)
             abs(j - i) <= 1 || return false
-            r <= 3 && (j != i || !(c == r || c == r + 3)) && return false
+            r <= d && (j != i || !(c == r || c == r + d)) && return false
         end
     end
     return true
@@ -27,54 +26,102 @@ end
 
 function _chain_plan(cp, rows)
     n = length(cp) - 1
-    n >= 12 && n % 6 == 0 || return nothing
-    m = n ÷ 6
-    byfield = _chain_layout(cp, rows, m, true)
-    byfield || _chain_layout(cp, rows, m, false) || return nothing
-    # Slots 1:18 store the 3×6 lower equations for each of the three bands.
-    # Slots 19 and 20 store the two diagonal coefficients per coordinate.
-    slots = zeros(Int, 20, 3, m)
-    for col in 1:n
-        j, c = _node(col, m, byfield)
-        for p in cp[col]:(cp[col + 1] - 1)
-            i, r = _node(rows[p], m, byfield)
-            if r <= 3
-                slots[c <= 3 ? 19 : 20, r, i] = p
-            else
-                slots[r - 3 + 3 * (c - 1), j - i + 2, i] = p
+    # As in the small-block solve, specialize only the small tuple widths.
+    for d in 1:8
+        m, rem = divrem(n, 2d)
+        m >= 2 && rem == 0 || continue
+        byfield = _chain_layout(cp, rows, m, d, true)
+        byfield || _chain_layout(cp, rows, m, d, false) || continue
+        slots = zeros(Int, 2d^2, 3, m)
+        pair = zeros(Int, 2, d, m)
+        for col in 1:n
+            j, c = _node(col, m, d, byfield)
+            for p in cp[col]:(cp[col + 1] - 1)
+                i, r = _node(rows[p], m, d, byfield)
+                if r <= d
+                    pair[c <= d ? 1 : 2, r, i] = p
+                else
+                    slots[r - d + d * (c - 1), j - i + 2, i] = p
+                end
             end
         end
+        return _ChainPlan(byfield ? 1 : 2d, byfield ? m : 1, slots, pair)
     end
-    return _ChainPlan(byfield ? 1 : 6, byfield ? m : 1, slots)
+    return nothing
 end
 
-struct _ChainFactors
+struct _ChainFactors{N}
     plan::_ChainPlan
-    pinv::Vector{_Vec3}
-    q::Vector{_Vec3}
-    position::Matrix{_Mat3}
-    lower::Vector{_Mat3}
-    inverse::Vector{_Mat3}
-    upper::Vector{_Mat3}
-    work::Vector{_Vec3}
+    pinv::Vector{_Vec{N}}
+    q::Vector{_Vec{N}}
+    position::Matrix{_Mat{N}}
+    lower::Vector{_Mat{N}}
+    inverse::Vector{_Mat{N}}
+    upper::Vector{_Mat{N}}
+    work::Vector{_Vec{N}}
+    scratch::Matrix{Float64}
 end
 
 function _chain_factors(plan, TG)
     (plan === nothing || TG !== Float64) && return nothing
+    return _chain_factors(plan, Val(size(plan.pair, 2)))
+end
+
+function _chain_factors(plan, ::Val{N}) where {N}
     n = size(plan.slots, 3)
-    return _ChainFactors(
-        plan, Vector{_Vec3}(undef, n), Vector{_Vec3}(undef, n),
-        Matrix{_Mat3}(undef, 3, n), Vector{_Mat3}(undef, n), Vector{_Mat3}(undef, n),
-        Vector{_Mat3}(undef, n), Vector{_Vec3}(undef, n)
+    return _ChainFactors{N}(
+        plan, Vector{_Vec{N}}(undef, n), Vector{_Vec{N}}(undef, n),
+        Matrix{_Mat{N}}(undef, 3, n), Vector{_Mat{N}}(undef, n), Vector{_Mat{N}}(undef, n),
+        Vector{_Mat{N}}(undef, n), Vector{_Vec{N}}(undef, n), Matrix{Float64}(undef, N, 2N)
     )
 end
 
 @inline _vsub(a, b) = map(-, a, b)
-@inline _mv(A, v) = ntuple(i -> muladd(A[1][i], v[1], muladd(A[2][i], v[2], A[3][i] * v[3])), Val(3))
+@inline function _mv(A, v::NTuple{N, T}) where {N, T}
+    return ntuple(Val(N)) do i
+        y = A[N][i] * v[N]
+        for j in (N - 1):-1:1
+            y = muladd(A[j][i], v[j], y)
+        end
+        y
+    end
+end
 @inline _mm(A, B) = map(v -> _mv(A, v), B)
 @inline _maxabs(A) = maximum(v -> maximum(abs, v), A)
 @inline _cross(a, b) = (a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1])
-@inline function _inverse3(A)
+# Partially pivoted Gauss-Jordan on a preallocated augmented matrix.
+function _inverse(A::_Mat{N}, W) where {N}
+    @inbounds begin
+        for j in 1:N, i in 1:N
+            W[i, j] = A[j][i]
+            W[i, j + N] = i == j
+        end
+        for k in 1:N
+            p = k
+            for i in (k + 1):N
+                abs(W[i, k]) > abs(W[p, k]) && (p = i)
+            end
+            # Swap the pivot column too. Its lower entries are the multipliers.
+            d = inv(W[p, k])
+            for j in k:(2N)
+                W[k, j], W[p, j] = W[p, j], W[k, j]
+                W[k, j] *= d
+            end
+            for i in 1:N
+                i == k && continue
+                a = W[i, k]
+                for j in (k + 1):2N
+                    W[i, j] = muladd(-a, W[k, j], W[i, j])
+                end
+            end
+        end
+        return ntuple(j -> ntuple(i -> W[i, N + j], Val(N)), Val(N))
+    end
+end
+
+@inline _inverse(A::_Mat{1}, W) = ((inv(A[1][1]),),)
+
+@inline function _inverse(A::_Mat{3}, W)
     # Scale before forming cofactors so a large, well-conditioned block
     # cannot overflow the determinant and silently return a zero inverse.
     s = inv(_maxabs(A))
@@ -89,7 +136,7 @@ end
 # block sweep, so test both products before committing to this pivot.
 @inline function _near_identity(A)
     tol = 64eps(Float64)
-    for j in 1:3, i in 1:3
+    for j in eachindex(A), i in eachindex(A)
         abs(A[j][i] - (j == i)) <= tol || return false
     end
     return true
@@ -98,33 +145,34 @@ end
 @inline _entry(values, k, τ) = iszero(k) ? 0.0 : τ * (@inbounds values[k])
 
 # For P*x + Q*v = a, substitute x = inv(P)*a - inv(P)*Q*v.
-# Cache the position terms for subsequent right-hand sides.
-@inline function _chain_band!(C, values, i, band, σ, τ)
+# Cache the local elimination terms for subsequent right-hand sides.
+@inline function _chain_band!(C::_ChainFactors{N}, values, i, band, σ, τ) where {N}
     j = i + band - 2
     slots = C.plan.slots
     @inbounds begin
-        R = ntuple(c -> ntuple(r -> _entry(values, slots[r + 3 * (c - 1), band, i], τ), Val(3)), Val(3))
-        S = ntuple(c -> ntuple(r -> _entry(values, slots[r + 3 * (c + 2), band, i], τ) + (band == 2 && r == c ? σ : 0.0), Val(3)), Val(3))
+        R = ntuple(c -> ntuple(r -> _entry(values, slots[r + N * (c - 1), band, i], τ), Val(N)), Val(N))
+        S = ntuple(c -> ntuple(r -> _entry(values, slots[r + N * (c + N - 1), band, i], τ) + (band == 2 && r == c ? σ : 0.0), Val(N)), Val(N))
         C.position[band, i] = map((v, d) -> map(x -> x * d, v), R, C.pinv[j])
         RQ = map((v, q) -> map(y -> y * q, v), R, C.q[j])
         return map(_vsub, S, RQ), max(_maxabs(S), _maxabs(RQ))
     end
 end
 
-@inline function _norminf3(A)
-    return maximum(i -> abs(A[1][i]) + abs(A[2][i]) + abs(A[3][i]), 1:3)
+@inline function _chain_norminf(A)
+    return maximum(i -> sum(col -> abs(col[i]), A), eachindex(A))
 end
 
-function _chain_shift!(C, values, σ, τ)
-    slots = C.plan.slots
+function _chain_shift!(C::_ChainFactors{N}, values, F) where {N}
+    σ, τ = F.σ, F.τ
+    slots = C.plan.pair
     n = length(C.pinv)
     limit = inv(cbrt(eps(Float64)))
     # Bound growth across the two solves together. In particular the
-    # position correction multiplies an already amplified velocity by q.
+    # local correction multiplies an already amplified solution by q.
     qmax = posmax = lowermax = uppermax = 1.0
     @inbounds for i in 1:n
-        d = ntuple(k -> σ + _entry(values, slots[19, k, i], τ), Val(3))
-        e = ntuple(k -> _entry(values, slots[20, k, i], τ), Val(3))
+        d = ntuple(k -> σ + _entry(values, slots[1, k, i], τ), Val(N))
+        e = ntuple(k -> _entry(values, slots[2, k, i], τ), Val(N))
         p = map(inv, d)
         maximum(abs, p) * max(maximum(abs, d), maximum(abs, e)) < limit || return false
         C.pinv[i] = p
@@ -133,59 +181,68 @@ function _chain_shift!(C, values, σ, τ)
     end
     @inbounds for i in 1:n
         D, scale = _chain_band!(C, values, i, 2, σ, τ)
-        posmax = max(posmax, _norminf3(C.position[2, i]))
+        posmax = max(posmax, _chain_norminf(C.position[2, i]))
         if i > 1
             L, _ = _chain_band!(C, values, i, 1, σ, τ)
-            posmax = max(posmax, _norminf3(C.position[1, i]))
+            posmax = max(posmax, _chain_norminf(C.position[1, i]))
             C.lower[i] = _mm(L, C.inverse[i - 1])
-            lowermax = max(lowermax, _norminf3(C.lower[i]))
+            lowermax = max(lowermax, _chain_norminf(C.lower[i]))
             D = map(_vsub, D, _mm(L, C.upper[i - 1]))
         end
         # Reject nearly singular Schur complements and excessive growth.
-        B = _inverse3(D)
+        B = _inverse(D, C.scratch)
         _maxabs(B) * max(scale, _maxabs(D)) < limit || return false
         _near_identity(_mm(D, B)) && _near_identity(_mm(B, D)) || return false
         C.inverse[i] = B
         if i < n
             U, _ = _chain_band!(C, values, i, 3, σ, τ)
-            posmax = max(posmax, _norminf3(C.position[3, i]))
+            posmax = max(posmax, _chain_norminf(C.position[3, i]))
             C.upper[i] = _mm(B, U)
-            uppermax = max(uppermax, _norminf3(C.upper[i]))
+            uppermax = max(uppermax, _chain_norminf(C.upper[i]))
         end
         qmax * posmax * lowermax * uppermax < limit || return false
     end
     return true
 end
 
-@inline _get3(x, k, s) = @inbounds (x[k], x[k + s], x[k + 2s])
-@inline function _put3!(x, k, s, v)
-    @inbounds x[k], x[k + s], x[k + 2s] = v
+@inline _getvec(x, k, s, ::Val{N}) where {N} = ntuple(i -> @inbounds(x[k + (i - 1) * s]), Val(N))
+@inline function _putvec!(x, k, s, v)
+    @inbounds for i in eachindex(v)
+        x[k + (i - 1) * s] = v[i]
+    end
     return nothing
 end
 
-function _chain_solve!(x, C)
+function _chain_solve!(x, C::_ChainFactors{N}) where {N}
     h, s = C.plan.step, C.plan.stride
     n = length(C.work)
     @inbounds for i in 1:n
         k = 1 + (i - 1) * h
-        b = _vsub(_get3(x, k + 3s, s), _mv(C.position[2, i], _get3(x, k, s)))
+        b = _vsub(_getvec(x, k + N * s, s, Val(N)), _mv(C.position[2, i], _getvec(x, k, s, Val(N))))
         if i > 1
-            b = _vsub(b, _mv(C.position[1, i], _get3(x, k - h, s)))
+            b = _vsub(b, _mv(C.position[1, i], _getvec(x, k - h, s, Val(N))))
             b = _vsub(b, _mv(C.lower[i], C.work[i - 1]))
         end
         if i < n
-            b = _vsub(b, _mv(C.position[3, i], _get3(x, k + h, s)))
+            b = _vsub(b, _mv(C.position[3, i], _getvec(x, k + h, s, Val(N))))
         end
         C.work[i] = b
     end
-    v = (0.0, 0.0, 0.0)
+    v = ntuple(_ -> 0.0, Val(N))
     @inbounds for i in n:-1:1
         k = 1 + (i - 1) * h
         y = _mv(C.inverse[i], C.work[i])
         v = i == n ? y : _vsub(y, _mv(C.upper[i], v))
-        pos = _vsub(map(*, C.pinv[i], _get3(x, k, s)), map(*, C.q[i], v))
-        _put3!(x, k, s, pos)
-        _put3!(x, k + 3s, s, v)
+        pos = _vsub(map(*, C.pinv[i], _getvec(x, k, s, Val(N))), map(*, C.q[i], v))
+        _putvec!(x, k, s, pos)
+        _putvec!(x, k + N * s, s, v)
     end
     return x
+end
+
+function _chain_columns!(P, C::_ChainFactors, m)
+    for j in 1:m
+        _chain_solve!(view(P, :, j), C)
+    end
+    return nothing
 end

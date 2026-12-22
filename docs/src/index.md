@@ -111,18 +111,23 @@ concurrent solves need one workspace each.
 
 See the [API reference](api.md) for the complete workspace lifecycle.
 
-## Sparse mechanical chains
+## Sparse chains of paired variables
 
 With `SparseArrays` and `PureKLU` loaded, `lhl(J)` analyzes the stored pattern of a
 sparse Jacobian. When `kernel = :auto` chooses a single sparse LU block, it also
-checks for a chain of three positions and three velocities per node. The supported
-orderings group the six components by node or store one component across all
-nodes at a time. Each position row can contain only its own position and velocity.
-Velocity rows can couple to any component at the same or either adjacent node.
+checks for a chain of cells with `q` local variables followed by `q` coupled
+variables, for `q` from 1 through 8. The entries may be ordered by cell or by
+field. Each local equation can involve only its own variable and its partner in
+the same cell. The remaining equations may couple to every variable in that cell
+and either immediate neighbor.
 
-For a real `Float64` matrix and shift, the solver eliminates the positions and
-factors the resulting block-tridiagonal velocity system with 3×3 blocks. Loading a
-shift and solving each right-hand side both take linear time in the number of nodes.
+For example, the three positions in a mechanical chain pair with three velocities.
+In a one-dimensional reaction–diffusion model, each locally bound species can
+pair with its mobile concentration. Only the mobile species diffuse.
+
+For a real `Float64` matrix and shift, eliminating the local variables leaves a
+block-tridiagonal system with `q × q` blocks. For `m` cells the shifted factorization
+costs `O(m q³)` and solving each right-hand side costs `O(m q²)`.
 A small pivot or excessive growth sends that shift to PureKLU. The next shift
 can use block elimination again. Query [`lhl_chain_active`](@ref) after each
 shift to distinguish the two paths. Use `kernel = :lu` to force PureKLU throughout.
