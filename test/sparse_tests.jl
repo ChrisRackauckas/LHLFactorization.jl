@@ -213,7 +213,34 @@ end
     @test isnothing(lhl(chain_matrix(m, 9); lhl_max = 24).chain)
 end
 
-@testset "sparse paired chains stay on LU" begin
+@testset "small chains retain the dense cost comparison" begin
+    J = chain_matrix(2, 8)
+    F = lhl(J; shift = ComplexF64)
+    @test F.sym.nlu == 0 && isnothing(F.sym.chain)
+    σ = 2.0 + 0.001im
+    lhl_shift!(F, σ, 1.0)
+    b = complex.(sin.(1.0:32))
+    @test (σ * I + J) * (F \ b) ≈ b
+    @test lhl(J; kernel = :lu).sym.nlu == 1
+end
+
+@testset "cyclic chain fallback checks the first solution" begin
+    n = 16
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, 1)]
+    J = [-E E; C (C - 2E)]
+    W = 1.04I + J
+    b = sin.(1.0:2n)
+    for opts in ((;), (; lhl_max = 24), (; kernel = :lu))
+        F = lhl(J; opts...)
+        lhl_shift!(F, 1.04, 1.0)
+        @test issuccess(F)
+        @test norm(W * (F \ b) - b) / norm(b) < 1.0e-10
+        @test W * (F \ [b 2b]) ≈ [b 2b]
+    end
+end
+
+@testset "weakly linked paired chains skip block tridiagonal elimination" begin
     # Eight bound and mobile species per cell. Only one species diffuses.
     m = 17
     J = spzeros(16m, 16m)
@@ -230,6 +257,9 @@ end
         F = lhl(A; lhl_max = cutoff)
         @test isnothing(F.chain)
         @test F.sym.nlu == 1
+        @test !isnothing(only(F.schur))
+        lhl_shift!(F, 0.81, -0.1)
+        @test only(F.schur).active
         check(A, F; shifts = ((0.81, -0.1), (0.82, -0.1)))
     end
     # A shift can nearly cancel a local pivot even on a well-conditioned
@@ -665,4 +695,34 @@ end
         @test W * (F \ b) ≈ b
         @test W * (F \ b[:, 1]) ≈ b[:, 1]
     end
+end
+
+@testset "simultaneous lazy Schur fallbacks" begin
+    n, blocks = 64, 320
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, 1)]
+    J = kron(sparse(1.0I, blocks, blocks), [-E E; C (C - 2E)])
+    F = lhl(J; thread = true, lhl_max = 24)
+    if Threads.nthreads() > 1
+        @test !isempty(F.shift_chunks) && !isempty(F.reduce_chunks)
+    end
+    ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
+    G = ext.SparseLHLFactorization(F; shift = ComplexF64)
+    A = 0.5J
+    A0 = copy(A)
+    lhl!(G, A)
+    S = lhl(A; lhl_max = 24)
+    b = sin.(1.0:size(J, 1))
+    original = copy(b)
+    @test all(i -> !isassigned(F.lu, i), eachindex(F.lu))
+    for (σ, active) in ((0.5, false), (2.0, true))
+        lhl_shift!(F, σ, 1.0)
+        lhl_shift!(S, σ, 1.0)
+        @test issuccess(F) && all(c -> c.active == active, F.schur)
+        @test length(unique(objectid, F.lu)) == blocks
+        x = F \ b
+        @test x == S \ b
+        @test (σ * I + A) * x ≈ b
+    end
+    @test A == A0 && b == original
 end

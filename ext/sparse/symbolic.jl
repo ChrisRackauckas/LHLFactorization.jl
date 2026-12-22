@@ -159,8 +159,8 @@ block triangular form (strongly connected components of `J`'s digraph, the BTF o
     `LHLFactorization.LHLWorkspace`.
   - `kernel = :lu`: every block of size ≥ 2 is factored by a sparse LU (PureKLU) at every
     shift — the KLU strategy, inside the same framework.
-  - `kernel = :auto`: blocks smaller than `lu_min` take the dense LHL kernel; a larger block
-    is probed with one PureKLU factorization of `probe[1]·I + probe[2]·J` restricted to it,
+  - `kernel = :auto`: blocks smaller than `lu_min` take the dense LHL kernel. The ordinary
+    full-block LU cost probe factors `probe[1]·I + probe[2]·J` restricted to the block,
     and the kernel with the smaller modelled cost per step wins, a step being one shift,
     `solves_per_shift` solves, and `1/shifts_per_reduce` of the one-time setup (the `O(b³)`
     Hessenberg reduction, or the LU's first factorization) — see [`CostModel`](@ref),
@@ -171,8 +171,10 @@ block triangular form (strongly connected components of `J`'s digraph, the BTF o
     before probing values. Each local equation must have one off-diagonal
     entry pointing to its own distinct retained variable. Each retained
     row must have at least two stored off-diagonal entries. A single supported
-    chain has priority. For other paired blocks, compare the cost of the
-    reduced pattern and recovery with dense LHL when eligible. Each block
+    chain has priority over Schur elimination when LU wins. Other paired
+    blocks estimate fill on a diagonally dominant matrix with the reduced
+    pattern, independent of `probe`, and compare the reduced factorization
+    and recovery with dense LHL when eligible. Each block
     uses its own `PureKLU.SchurKLU` workspace and retries rejected shifts
     with fresh pivots for the entire block.
     `kernel = :lu` bypasses both specializations.
@@ -202,7 +204,8 @@ The first fallback from sparse Schur elimination allocates the full block LU unl
 
 Except for full-system fallback, an LU block can reuse a healthy factorization's pivots on the
 next shift. If refactorization encounters a zero pivot or `min|U_ii| / max|U_ii| ≤ lu_repivot`,
-the current shift retries with fresh pivots. These replacement pivots are also eligible for
+the current shift retries with fresh pivots. Excessive growth on a fresh factorization
+triggers a retry with strict partial pivoting. The replacement pivots are eligible for
 reuse if healthy. The default `lu_repivot` is `eps^(3/4)`, about `10⁻¹²` for `Float64`.
 Set `lu_repivot = 0` to disable the ratio check.
 
@@ -319,7 +322,7 @@ function slhl_analyze(
         end
         uselu = false
         e = BlockEstimate(b, lhl_cost, NaN, NaN, NaN, NaN)
-        if kernel == :lu || !isnothing(chain) || (kernel == :auto && b > lhl_max)
+        if kernel == :lu || (kernel == :auto && b > lhl_max)
             uselu = true
         elseif !isnothing(schur)
             lnz, unz, flops = _probe_schur(schur, lu_scale, Float64(lu_tol))
@@ -349,6 +352,7 @@ function slhl_analyze(
             end
         end
         est[k] = e
+        uselu || (chain = nothing)
         if uselu
             kind[k] = KIND_LU
             nlu += 1

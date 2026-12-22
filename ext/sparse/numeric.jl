@@ -94,15 +94,14 @@ function _new_lu(sym, cp, rows, w::Vector{TG}) where {TG}
     b = length(cp) - 1
     S = SparseMatrixCSC{TG, Int}(b, b, cp, rows, w)
     prealloc = sym.luprealloc < 0 ? nothing : sym.luprealloc > 0
-    K = PureKLU.klu(S; full_factor = false, tol = sym.lutol, fully_preallocated = prealloc)
-    K.common.scale = Cint(sym.luscale)
-    setfield!(K, :numeric, PureKLU._alloc_numeric(TG, getfield(K, :symbolic), K.common, K.colptr))
-    return K
+    return PureKLU.klu(
+        S; scale = sym.luscale, tol = sym.lutol, fully_preallocated = prealloc,
+        check = false, allowsingular = true
+    )
 end
 
 # The shift-dependent half for the LU blocks of a factorization: a PureKLU factorization per
-# block (of the shift's element type), its numeric sized by PureKLU's allocator so that the
-# first real factorization allocates nothing.
+# block. Factor an identity on the block pattern to reserve the numeric workspace.
 function _lu_blocks(::Type{TG}, sym::SparseLHLSymbolic) where {TG}
     KF = _kftype(TG)
     lu = Vector{KF}(undef, sym.nlu)
@@ -115,6 +114,7 @@ function _lu_blocks(::Type{TG}, sym::SparseLHLSymbolic) where {TG}
         luwork[l] = w
         # Allocate the full fallback only if a shift rejects the Schur complement.
         if isnothing(sym.schur[l]) || sym.luprealloc > 0
+            w[sym.ludiag[l]] .= one(TG)
             lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
         end
     end
@@ -531,6 +531,7 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     end
     if !isassigned(F.lu, l)
         F.lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
+        return first(_check_fresh_lu!(F.lu[l], w, sym.lurepivot))
     end
     K = F.lu[l]
     info, healthy = _factor_lu!(K, w, F.lufactored[l], sym.lurepivot)
@@ -548,8 +549,23 @@ function _factor_lu!(K, w, reuse, tol)
             return 0, true
         end
     end
-    K.nzval = w
-    PureKLU.klu_factor!(K; check = false, allowsingular = true)
+    PureKLU.klu!(K, w; reuse_pivots = false, check = false, allowsingular = true)
+    return _check_fresh_lu!(K, w, tol)
+end
+
+function _check_fresh_lu!(K, w, tol)
+    # Diagonal preference can cause large growth even without pivot reuse.
+    # Repair this factor before solving the first right-hand side.
+    if K.common.status == PureKLU.KLU_OK && K.common.tol < 1 &&
+            !(PureKLU.rgrowth(K) > cbrt(eps(real(eltype(w)))))
+        oldtol = K.common.tol
+        try
+            K.common.tol = 1.0
+            PureKLU.klu!(K, w; reuse_pivots = false, check = false, allowsingular = true)
+        finally
+            K.common.tol = oldtol
+        end
+    end
     status = K.common.status
     status >= PureKLU.KLU_OK ||
         error("PureKLU failed on a diagonal block (status code $(Int(status))); the block's pattern is invalid")

@@ -119,9 +119,10 @@ checks for a chain of cells with `q` local variables followed by `q` coupled
 variables, for `q` from 1 through 8. The entries may be ordered by cell or by
 field. Each local equation can involve only its own variable and its partner in
 the same cell. The remaining equations may couple to every variable in that cell
-and either immediate neighbor. The solver keeps sparse LU when adjacent cells share
-fewer than `2q` stored entries per interface on average, counting both directions.
-This avoids forming dense blocks when only a few species diffuse.
+and either immediate neighbor. A chain with fewer than `2q` stored entries per
+interface on average, counting both directions, skips block-tridiagonal
+elimination. It can still qualify for sparse Schur elimination. The `probe`
+keyword applies only to the ordinary full-block LU cost probe.
 
 For example, the three positions in a mechanical chain pair with three velocities.
 In a one-dimensional reaction–diffusion model, each locally bound species can
@@ -165,7 +166,9 @@ The same elimination and recovery apply when LHL solves the retained
 system with a quadratic pencil.
 An unsafe local pivot, excessive growth across elimination and recovery,
 a reduced row or column lost to cancellation or a failed reduced factorization
-selects a fresh LU of that entire block for the shift. Other blocks keep their
+selects a fresh LU of that entire block for the shift. If the fresh pivots
+cause excessive growth, the solver retries with strict partial pivoting.
+Other blocks keep their
 own factors. The next shift can retry
 elimination. The first fallback allocates the full LU on demand unless
 `lu_fully_preallocated = true`.
