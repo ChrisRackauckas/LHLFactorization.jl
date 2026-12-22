@@ -232,6 +232,19 @@ end
         @test F.sym.nlu == 1
         check(A, F; shifts = ((0.81, -0.1), (0.82, -0.1)))
     end
+    # A shift can nearly cancel a local pivot even on a well-conditioned
+    # matrix. Reject the reused pivots before solving the current system.
+    b = sin.(1.0:(16m))
+    for kernel in (:auto, :lu), σ in (nextfloat(1.0), 1.0000000001)
+        F = lhl(J; kernel)
+        for shift in (3.0, σ)
+            lhl_shift!(F, shift, 1.0)
+            A = shift * I + J
+            @test issuccess(F)
+            @test bwd(A, F \ b, b) < 1.0e-10
+            @test A * (F \ [b 2b]) ≈ [b 2b]
+        end
+    end
     # Diagonal neighbor blocks from diffusion of all eight species.
     for i in 1:(m - 1), r in 2:8
         k = 16i + r
