@@ -178,18 +178,59 @@ end
     check(Jf, lhl(Jf; kernel = :lhl); tol = 1.0e-4)
 end
 
-# Three positions and three velocities per node. The kinematic rows omit
-# the diagonal, so the CSC map must also handle inserted shift entries.
-function chain_matrix(m)
+# Omit the local diagonal so the CSC map also handles inserted shift entries.
+function chain_matrix(m, q = 3)
     rng = MersenneTwister(32)
-    J = spzeros(6m, 6m)
-    for i in 0:(m - 1), r in 1:3
-        J[6i + r, 6i + r + 3] = 1.0
-        for j in max(0, i - 1):min(m - 1, i + 1), c in 1:6
-            J[6i + r + 3, 6j + c] = 0.02 * randn(rng) - (i == j && c == r)
+    J = spzeros(2q * m, 2q * m)
+    for i in 0:(m - 1), r in 1:q
+        k = 2q * i + r
+        J[k, k + q] = 1.0
+        for j in max(0, i - 1):min(m - 1, i + 1), c in 1:(2q)
+            J[k + q, 2q * j + c] = 0.02 * randn(rng) - (i == j && c == r)
         end
     end
     return J
+end
+
+@testset "paired block widths and orderings" begin
+    m = 17
+    for q in 1:8
+        J = chain_matrix(m, q)
+        p = vec(permutedims(reshape(1:size(J, 1), 2q, m)))
+        B = randn(MersenneTwister(q), size(J, 1), 2)
+        for A in (J, SparseMatrixCSC{Float64, Int32}(J[p, p]))
+            F = lhl(A; lhl_max = 24)
+            for σ in (-10.0, 0.0, 3.0)
+                lhl_shift!(F, σ, 1.0)
+                @test lhl_chain_active(F) == !iszero(σ)
+                @test (σ * I + A) * (F \ B) ≈ B
+                x = view(zeros(2 * size(A, 1)), 1:2:(2 * size(A, 1)))
+                ldiv!(x, F, B[:, 1])
+                @test (σ * I + A) * x ≈ B[:, 1]
+            end
+        end
+    end
+    @test isnothing(lhl(chain_matrix(m, 9); lhl_max = 24).chain)
+end
+
+@testset "pivoting inside a reduced block" begin
+    J = chain_matrix(17, 2)
+    fill!(nonzeros(J), 0.0)
+    J[3, 3] = -1.0
+    J[3, 4] = J[4, 3] = 1.0
+    b = collect(1.0:size(J, 1))
+    F = lhl(J; lhl_max = 24)
+    lhl_shift!(F, 1.0, 1.0)
+    @test lhl_chain_active(F)
+    @test (I + J) * (F \ b) ≈ b
+
+    # Moving the pivot to the next cell requires a global LU pivot.
+    J[3, 4] = J[4, 3] = 0.0
+    J[3, 7] = J[7, 3] = 1.0
+    lhl!(F, J)
+    lhl_shift!(F, 1.0, 1.0)
+    @test !lhl_chain_active(F) && issuccess(F)
+    @test (I + J) * (F \ b) ≈ b
 end
 
 @testset "block-tridiagonal mechanical chains" begin

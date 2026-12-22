@@ -13,7 +13,7 @@ This extension therefore:
  2. reduces each irreducible diagonal block once with the dense LHL kernels of this package
     (packed small-block storage, or an [`LHLWorkspace`](@ref) above `small_max`), or — where a
     cost model finds it cheaper — factors it with a sparse LU ([PureKLU](https://github.com/SciML/PureKLU.jl))
-    refactored per shift, with a block-tridiagonal solver for mechanical chains,
+    refactored per shift, with a block-tridiagonal solver for chains of paired variables,
  3. keeps the off-diagonal blocks sparse and untransformed, applied in the block
     back-substitution.
 
@@ -68,7 +68,7 @@ Analyze and reduce a square sparse `J` for the shifted family `(σI + τJ)`.  Fo
 solves (`eltype(J)` or `Complex{real(eltype(J))}`); `kernel` is `:auto` (per-block cost
 model), `:lhl` (dense LHL on every block) or `:lu` (PureKLU on every block); `thread = true`
 threads the shift and reduction over blocks. For a single sparse LU block, `:auto`
-also recognizes three-dimensional mechanical chains with real `Float64` shifts and
+also recognizes chains with one to eight pairs of variables per cell for real `Float64` shifts and
 falls back to PureKLU on unsafe pivots. See the extension's docstring and
 `slhl_analyze` for the full keyword set.
 """

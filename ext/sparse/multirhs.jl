@@ -565,9 +565,7 @@ function _ldiv_multi_perm!(P::Matrix{TG}, F::SparseLHLFactorization{T, TG}, m::I
     sym = F.sym
     n = sym.n
     if F.chain_active
-        for j in 1:m
-            _chain_solve!(view(P, :, j), F.chain)
-        end
+        _chain_columns!(P, F.chain, m)
         return P
     end
     W = F.mwork

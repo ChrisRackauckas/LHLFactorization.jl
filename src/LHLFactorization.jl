@@ -4826,8 +4826,8 @@ lhl_isreduced(ws::LHLWorkspace) = ws.reduced
 """
     lhl_chain_active(F) -> Bool
 
-Whether the current shift uses the guarded block-tridiagonal solve for mechanical
-chains. Query after [`lhl_shift!`](@ref). A rejected shift uses pivoted LU and
+Whether the current shift uses the guarded block-tridiagonal solve for a chain
+of paired variables. Query after [`lhl_shift!`](@ref). A rejected shift uses pivoted LU and
 returns `false` here, even if the previous shift used block elimination. Dense
 workspaces and factorizations without a current shift also return `false`.
 """

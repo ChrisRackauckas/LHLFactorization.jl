@@ -497,7 +497,7 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     sym = F.sym
     base = F.luvals[l]
     if F.chain !== nothing
-        F.chain_active = _chain_shift!(F.chain, base, σ, τ)
+        F.chain_active = _chain_shift!(F.chain, base, F)::Bool
         F.chain_active && return 0
     end
     w = F.luwork[l]
@@ -617,7 +617,10 @@ function _ldiv_same!(x::AbstractVector, F::SparseLHLFactorization{T, TG}) where 
     length(x) == n || throw(DimensionMismatch("x has length $(length(x)), the factorization is $(n)×$(n)"))
     # One block: the SCC order is the identity, the block kernel works on x in place.
     if sym.nblocks == 1
-        F.chain_active && return _chain_solve!(x, F.chain)
+        if F.chain_active
+            _chain_solve!(x, F.chain)
+            return x
+        end
         if sym.kind[1] == KIND_LU && !(x isa StridedVector && stride(x, 1) == 1)
             # PureKLU requires contiguous storage even on fallback shifts.
             _block_solve!(F, 1, copyto!(F.X, x))
