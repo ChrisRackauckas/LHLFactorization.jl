@@ -451,10 +451,6 @@ refactorization of every sparse-LU block, the scalar blocks' reciprocals.  `(1, 
 """
 function slhl_shift!(F::SparseLHLFactorization{T, TG}, σ, τ) where {T, TG}
     _isreduced(F) || throw(ArgumentError("the factorization holds no reduction; call slhl! first"))
-    if F.luepoch != F.epoch[]
-        fill!(F.lufactored, false)     # the LU blocks' values changed: pivot afresh
-        F.luepoch = F.epoch[]
-    end
     if TG <: Real && !(isreal(σ) && isreal(τ))
         throw(
             ArgumentError(
@@ -465,6 +461,10 @@ function slhl_shift!(F::SparseLHLFactorization{T, TG}, σ, τ) where {T, TG}
     end
     σ = convert(TG, σ)
     τ = convert(TG, τ)
+    if F.luepoch != F.epoch[]
+        fill!(F.lufactored, false)     # the LU blocks' values changed: pivot afresh
+        F.luepoch = F.epoch[]
+    end
     F.σ = σ
     F.τ = τ
     sym = F.sym

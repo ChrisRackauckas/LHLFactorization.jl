@@ -236,6 +236,11 @@ end
         @test !lhl_chain_active(F)
         # G shares the reduction, but its shift still belongs to the old values.
         @test !lhl_chain_active(G)
+        @test_throws ArgumentError lhl_shift!(G, im, 1.0)
+        @test !lhl_chain_active(G)
+        lhl_shift!(G, 1.0, 1.0)
+        @test lhl_chain_active(G)
+        @test G \ B ≈ B
         lhl_shift!(F, 0.0, 1.0)
         @test !issuccess(F) && !lhl_chain_active(F)
         lhl!(F, A)
