@@ -556,8 +556,9 @@ end
 function _check_fresh_lu!(K, w, tol)
     # Diagonal preference can cause large growth even without pivot reuse.
     # Repair this factor before solving the first right-hand side.
-    if K.common.status == PureKLU.KLU_OK && K.common.tol < 1 &&
-            !(PureKLU.rgrowth(K) > cbrt(eps(real(eltype(w)))))
+    retry = K.common.status == PureKLU.KLU_OK && K.common.tol < 1 &&
+        !(PureKLU.rgrowth(K) > cbrt(eps(real(eltype(w)))))
+    if retry
         oldtol = K.common.tol
         try
             K.common.tol = 1.0
@@ -578,7 +579,9 @@ function _check_fresh_lu!(K, w, tol)
         c = Int(K.common.singular_col)
         return (c >= 0 ? c + 1 : 1), false
     end
-    return 0, status == PureKLU.KLU_OK && _healthy_pivots(K, tol)
+    # A rescue pivot order can amplify errors at the next shift even if
+    # the diagonal ratio still looks healthy. Recompute it on that shift.
+    return 0, !retry && status == PureKLU.KLU_OK && _healthy_pivots(K, tol)
 end
 
 # min|U_ii| / max|U_ii| of a PureKLU numeric (the diagonal of U is stored separately), an
@@ -625,14 +628,9 @@ over the block triangular form, each dense block through `Z⁻¹`, its Hessenber
 `Z`, each LU block through its sparse triangular solves, the off-diagonal blocks as sparse
 multiply–adds.  `LinearAlgebra.ldiv!(F, x)`, `ldiv!(y, F, x)` and `F \\ b` are the same.
 
-`x` may have an element type other than the factorization's shift type `TG`: a
-`Complex{TG}` (or narrower complex) right-hand side on a real factorization, a real or
-complex type that promotes to `TG`, or — with ForwardDiff loaded — a `ForwardDiff.Dual` on
-a real factorization.  The factorization is a linear operator, so such an `x` is solved by
-channels: its `TG`-components are laid out as the columns of a reusable `n × m` scratch,
-each column goes through the ordinary solve, and the components are reassembled
-(PureKLU's real-factor / Dual-RHS path).  Allocation-free after the first call with a given
-`m`; exact in `TG` arithmetic.
+A real factorization can solve a complex right-hand side by splitting it
+into real and imaginary channels. Each channel uses the ordinary solve.
+The scratch space is reused after the first solve with a given channel count.
 """
 function slhl_ldiv!(x::AbstractVector{S}, F::SparseLHLFactorization{T, TG}) where {S, T, TG}
     S === TG && return _ldiv_same!(x, F)
@@ -645,8 +643,6 @@ function _mixed_error(::Type{S}, ::Type{T}) where {S, T}
     msg = "cannot solve in place a right-hand side of element type $S with a $T factorization"
     if S <: Real && T <: Complex
         msg *= ": a real x cannot hold the complex solution; use `F \\ b` or a complex x"
-    elseif S <: Real && !(S <: AbstractFloat)
-        msg *= " (a ForwardDiff.Dual right-hand side needs `using ForwardDiff`)"
     elseif promote_type(S, T) !== T
         msg *= ": $S does not fit the factorization's channels; use `F \\ b`, which promotes"
     end
@@ -731,7 +727,7 @@ end
 # ---------------------------------------------------------------------------
 # Mixed element types.  `_channels(S, T)` is the number of `T`-columns a right-hand side of
 # element type `S` occupies (0 = not solvable with this factorization); `_split_channels!`
-# and `_merge_channels!` move the components.  The ForwardDiff extension adds `Dual`.
+# and `_merge_channels!` move the components.
 # ---------------------------------------------------------------------------
 _channels(::Type{S}, ::Type{T}) where {S, T} = 0
 _channels(::Type{S}, ::Type{T}) where {S <: Real, T <: Real} = promote_type(S, T) === T ? 1 : 0
@@ -765,8 +761,7 @@ function _merge_channels!(x::AbstractVector{Complex{S}}, B::Matrix{T}, ::Type{Co
     return x
 end
 
-# The channel scratches only ever grow: alternating channel counts (a complex solve, then a
-# Dual one with a different chunk size) allocate nothing after their first use.
+# Channel buffers only grow, so alternating widths reuse their storage.
 @inline function _grow_scratch!(F::SparseLHLFactorization{T, TG}, which::Val, n::Int, m::Int) where {T, TG}
     B = which === Val(:solve) ? F.solve_scratch : which === Val(:refine) ? F.refine_scratch : F.perm_scratch
     if size(B, 1) != n || size(B, 2) < m
@@ -789,7 +784,7 @@ function LinearAlgebra.ldiv!(y::AbstractVector, F::SparseLHLFactorization, x::Ab
 end
 # `F \ b` works on a copy whose element type is that of `b / F`'s entries, as for any
 # `Factorization`: a `Float32` or `Int` `b` on a `Float64` factorization comes back `Float64`,
-# a real `b` on a complex factorization complex, a `Complex{T}` or `Dual` `b` keeps its type
+# a real `b` on a complex factorization complex, a `Complex{T}` `b` keeps its type
 # (and solves through channels).
 function _solve_copy(F::SparseLHLFactorization{T, TG}, B::AbstractVecOrMat{S}) where {T, TG, S}
     R = typeof(oneunit(S) / oneunit(TG))

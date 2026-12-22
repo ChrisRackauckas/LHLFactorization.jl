@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # Multi-right-hand-side solves and refinement.
 #
-# A right-hand side of another element type (a `Complex{TG}`, a `ForwardDiff.Dual`, a matrix)
+# A right-hand side of another element type (a `Complex{TG}`, for example)
 # decomposes into `m` channels of the solve type `TG` (see `_channels` in numeric.jl).  The
 # single-vector `_ldiv_same!` streams every block's `L` / `Gᵀ` (dense) or `L`/`U` (LU) once
 # per channel; here one block-major pass over the block triangular form solves all `m`

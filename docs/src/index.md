@@ -167,9 +167,8 @@ system with a quadratic pencil.
 An unsafe local pivot, excessive growth across elimination and recovery,
 a reduced row or column lost to cancellation or a failed reduced factorization
 selects a fresh LU of that entire block for the shift. If the fresh pivots
-cause excessive growth, the solver retries with strict partial pivoting.
-Other blocks keep their
-own factors. The next shift can retry
+cause excessive growth, the solver retries with strict partial pivoting
+for this shift only. Other blocks keep their own factors. The next shift can retry
 elimination. The first fallback allocates the full LU on demand unless
 `lu_fully_preallocated = true`.
 

@@ -240,6 +240,26 @@ end
     end
 end
 
+@testset "strict pivot retry is local to one shift" begin
+    n = 24
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, 1)]
+    J = [-E E; C (C - 2E)]
+    J[1, 2] = 0.1
+    F = lhl(J)
+    b = sin.(1.0:2n)
+    B = [b 2b]
+    for σ in (1.55, 3.8)
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F)
+        W = σ * I + J
+        x = F \ b
+        @test bwd(W, x, b) < 1.0e-10
+        @test norm(W * x - b) / norm(b) < 1.0e-10
+        @test norm(W * (F \ B) - B) / norm(B) < 1.0e-10
+    end
+end
+
 @testset "weakly linked paired chains skip block tridiagonal elimination" begin
     # Eight bound and mobile species per cell. Only one species diffuses.
     m = 17
@@ -695,6 +715,36 @@ end
         @test W * (F \ b) ≈ b
         @test W * (F \ b[:, 1]) ≈ b[:, 1]
     end
+end
+
+_shift_bytes(F, σ) = @allocated lhl_shift!(F, σ, one(σ))
+
+@testset "preallocated first shifts and strict pivot retry" begin
+    n = 24
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, 1)]
+    J = [-E E; C (C - 2E)]
+    # Separate blocks are eligible for Schur elimination instead of the chain solver.
+    A = blockdiag(J, J)
+    b = sin.(1.0:size(A, 1))
+    for T in (Float64, ComplexF64), scale in 0:2
+        opts = (; shift = T, lu_scale = scale, lu_fully_preallocated = true, lhl_max = 24)
+        for (s, active, pencil) in ((100.0, true, true), (3.0, true, false), (1.0, false, false))
+            σ = T(s)
+            _shift_bytes(lhl(A; opts...), σ)
+            F = lhl(A; opts...)
+            @test _shift_bytes(F, σ) == 0
+            @test all(c -> c.active == active, F.schur)
+            active && @test all(c -> (c.degree >= 0) == pencil, F.schur)
+            @test (σ * I + A) * (F \ b) ≈ b
+        end
+    end
+    J[1, 2] = 0.1
+    _shift_bytes(lhl(J; lu_fully_preallocated = true), 1.55)
+    F = lhl(J; lu_fully_preallocated = true)
+    @test _shift_bytes(F, 1.55) == 0
+    @test only(F.lu).common.tol == 0.001
+    @test !only(F.lufactored)
 end
 
 @testset "simultaneous lazy Schur fallbacks" begin
