@@ -240,16 +240,18 @@ end
     end
 end
 
-@testset "strict pivot retry is local to one shift" begin
-    n = 24
+@testset "check each shift after a strict pivot retry" for (n, entry, shifts) in (
+            (24, 0.1, (1.55, 3.8)), (22, 0.5, (1.48, 2.5, 1.368)),
+            (24, 0.1, (1.55, 2.5, 1.45)),
+        ), preallocate in (nothing, true)
     E = sparse(1.0I, n, n)
     C = E[:, circshift(1:n, 1)]
     J = [-E E; C (C - 2E)]
-    J[1, 2] = 0.1
-    F = lhl(J)
+    J[1, 2] = entry
+    F = lhl(J; lu_fully_preallocated = preallocate)
     b = sin.(1.0:2n)
     B = [b 2b]
-    for σ in (1.55, 3.8)
+    for σ in shifts
         lhl_shift!(F, σ, 1.0)
         @test issuccess(F)
         W = σ * I + J
@@ -257,6 +259,22 @@ end
         @test bwd(W, x, b) < 1.0e-10
         @test norm(W * x - b) / norm(b) < 1.0e-10
         @test norm(W * (F \ B) - B) / norm(B) < 1.0e-10
+    end
+end
+
+@testset "large lower multipliers despite moderate reciprocal growth" begin
+    n = 12
+    H = diagm(1 => ones(n - 1))
+    H[1, 1] = H[2, 2] = 2.0^(-30)
+    H[3:n, 1] = 64.0 .^ ((3:n) .- n)
+    J = sparse(ones(n, n))
+    nonzeros(J) .= vec(H)
+    F = lhl(J; kernel = :lu)
+    b = sin.(1.0:n)
+    for σ in (10.0, 0.0)
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F)
+        @test norm((σ * I + J) * (F \ b) - b) / norm(b) < 1.0e-10
     end
 end
 

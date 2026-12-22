@@ -545,7 +545,7 @@ function _factor_lu!(K, w, reuse, tol)
         PureKLU.klu!(K, w; check = false, allowsingular = true)
         # Check the new factors before returning this shift to the caller.
         # Healthy pivots at the previous shift can now be nearly zero.
-        if K.common.status == PureKLU.KLU_OK && _healthy_pivots(K, tol)
+        if K.common.status == PureKLU.KLU_OK && _healthy_pivots(K, tol) && _healthy_growth(K)
             return 0, true
         end
     end
@@ -556,8 +556,7 @@ end
 function _check_fresh_lu!(K, w, tol)
     # Diagonal preference can cause large growth even without pivot reuse.
     # Repair this factor before solving the first right-hand side.
-    retry = K.common.status == PureKLU.KLU_OK && K.common.tol < 1 &&
-        !(PureKLU.rgrowth(K) > cbrt(eps(real(eltype(w)))))
+    retry = K.common.status == PureKLU.KLU_OK && K.common.tol < 1 && !_healthy_growth(K)
     if retry
         oldtol = K.common.tol
         try
@@ -582,6 +581,18 @@ function _check_fresh_lu!(K, w, tol)
     # A rescue pivot order can amplify errors at the next shift even if
     # the diagonal ratio still looks healthy. Recompute it on that shift.
     return 0, !retry && status == PureKLU.KLU_OK && _healthy_pivots(K, tol)
+end
+
+# As in SchurKLU, bound the amplification in both triangular solves.
+# Reciprocal growth alone can miss arbitrarily large multipliers in L.
+function _healthy_growth(K::PureKLU.KLUFactorization{Tv}) where {Tv}
+    maxL = one(real(Tv))
+    for block in getfield(K, :numeric).LUbx
+        @inbounds @simd for i in 1:block.Li_used
+            maxL = max(maxL, abs(block.Lx[i]))
+        end
+    end
+    return isfinite(maxL) && PureKLU.rgrowth(K) > maxL * cbrt(eps(real(Tv)))
 end
 
 # min|U_ii| / max|U_ii| of a PureKLU numeric (the diagonal of U is stored separately), an

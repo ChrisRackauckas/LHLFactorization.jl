@@ -203,8 +203,9 @@ The first fallback from sparse Schur elimination allocates the full block LU unl
 `lu_fully_preallocated = true`.
 
 Except for full-system fallback, an LU block can reuse a healthy factorization's pivots on the
-next shift. If refactorization encounters a zero pivot or `min|U_ii| / max|U_ii| ≤ lu_repivot`,
-the current shift retries with fresh pivots. Excessive growth on a fresh factorization
+next shift. If refactorization encounters a zero pivot, `min|U_ii| / max|U_ii| ≤ lu_repivot`,
+or excessive growth in either triangular factor, the current shift retries with fresh
+pivots. Excessive growth on a fresh factorization
 triggers a retry with strict partial pivoting. Pivots from this retry are used only
 for the current shift. The default `lu_repivot` is `eps^(3/4)`, about `10⁻¹²` for `Float64`.
 Set `lu_repivot = 0` to disable the ratio check.

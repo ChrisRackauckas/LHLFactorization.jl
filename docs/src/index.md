@@ -166,7 +166,9 @@ The same elimination and recovery apply when LHL solves the retained
 system with a quadratic pencil.
 An unsafe local pivot, excessive growth across elimination and recovery,
 a reduced row or column lost to cancellation or a failed reduced factorization
-selects a fresh LU of that entire block for the shift. If the fresh pivots
+selects a fresh LU of that entire block for the shift. When full LU reuses a
+pivot order it checks both the lower multipliers and reciprocal pivot growth
+before accepting the refactorization. If the fresh pivots
 cause excessive growth, the solver retries with strict partial pivoting
 for this shift only. Other blocks keep their own factors. The next shift can retry
 elimination. The first fallback allocates the full LU on demand unless
