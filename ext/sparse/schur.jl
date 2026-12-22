@@ -92,6 +92,7 @@ function _schur_shift!(C, base, sym, σ, τ, reuse)
     L = C.plan
     dg = sym.ludiag[1]
     limit = inv(cbrt(eps(Float64)))
+    recovery = elimination = 1.0
     @inbounds for j in eachindex(L.kept)
         d = τ * base[dg[L.removed[j]]]
         p = σ + d
@@ -102,17 +103,27 @@ function _schur_shift!(C, base, sym, σ, τ, reuse)
         ip = inv(p)
         isfinite(ip) || return false
         C.pinv[j], C.qscaled[j] = ip, q * ip
+        recovery = max(recovery, abs(C.qscaled[j]))
+        scale = column = 0.0
         for k in L.colptr[j]:(L.colptr[j + 1] - 1)
             r, s = L.rslot[k], L.sslot[k]
             m = iszero(r) ? zero(p) : (τ * base[r]) * ip
-            abs(m) < limit || return false
+            elimination = max(elimination, abs(m))
             C.multipliers[k] = m
             v = iszero(s) ? zero(p) : τ * base[s]
             v += L.rowval[k] == j ? σ : zero(p)
-            t = v - m * q
+            correction = m * q
+            scale = max(scale, abs(v), abs(correction))
+            t = v - correction
+            column = max(column, abs(t))
             isfinite(t) || return false
             C.values[k] = t
         end
+        # A roundoff-sized column can hide a singular original system.
+        column > 8eps(Float64) * scale || return false
+        # Recovery amplifies errors made in the elimination, including
+        # errors from reusing pivots on the reduced matrix.
+        recovery * elimination < limit || return false
     end
     _, healthy = _factor_lu!(C.lu, C.values, reuse, sym.lurepivot)
     return healthy

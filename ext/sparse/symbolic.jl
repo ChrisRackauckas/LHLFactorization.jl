@@ -169,7 +169,8 @@ block triangular form (strongly connected components of `J`'s digraph, the BTF o
     that would cost); `kernel = :lhl` forces it regardless.
     For a single irreducible `Float64` block eligible for LU, detect pairs
     before probing values. Each local equation must have one off-diagonal
-    entry pointing to its own distinct retained variable. Real shifts on a
+    entry pointing to its own distinct retained variable. Each retained
+    row must have at least two stored off-diagonal entries. Real shifts on a
     supported chain use block elimination first. Other paired graphs use a
     sparse Schur complement. Rejected shifts use fresh full-system pivots.
     `kernel = :lu` bypasses both specializations.

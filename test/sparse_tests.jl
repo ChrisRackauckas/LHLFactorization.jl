@@ -491,15 +491,17 @@ end
     # retaining the full grid pattern. The next shift can still recover.
     A = copy(J)
     nonzeros(A) .= 0
-    for i in 1:n
-        A[i, n + i] = A[n + i, i] = 1.0
+    for a in (1.0, 49.0)
+        for i in 1:n
+            A[i, n + i] = A[n + i, i] = a
+        end
+        F = lhl(A; lhl_max = 24)
+        lhl_shift!(F, a, 1.0)
+        @test !F.schur.active && !issuccess(F)
+        lhl_shift!(F, 2a, 1.0)
+        @test F.schur.active && issuccess(F)
+        @test (2a * I + A) * (F \ B) ≈ B
     end
-    F = lhl(A; lhl_max = 24)
-    lhl_shift!(F, 1.0, 1.0)
-    @test !F.schur.active && !issuccess(F)
-    lhl_shift!(F, 2.0, 1.0)
-    @test F.schur.active && issuccess(F)
-    @test (2I + A) * (F \ B) ≈ B
     # Symbolic selection must work before the integrator fills in J.
     proto = copy(J)
     fill!(nonzeros(proto), 0.0)
@@ -534,4 +536,21 @@ end
     P[1, n + 2] = 1.0
     dropzeros!(P)
     @test lhl(P; lhl_max = 24).schur === nothing
+end
+
+@testset "growth across both stages of sparse elimination" begin
+    n = 24
+    E = sparse(1.0I, n, n)
+    R = E[:, [isodd(i) ? i + 1 : i - 1 for i in 1:n]]
+    C = E[:, circshift(1:n, 1)]
+    J = [-E E; R 0.01C]
+    b = sin.(1.0:2n)
+    F = lhl(J)
+    for (σ, active) in ((1.01, true), (1.00001, false), (1.01, true))
+        lhl_shift!(F, σ, 1.0)
+        W = σ * I + J
+        @test F.schur.active == active
+        @test bwd(W, F \ b, b) < 1.0e-10
+        @test W * (F \ [b 2b]) ≈ [b 2b]
+    end
 end

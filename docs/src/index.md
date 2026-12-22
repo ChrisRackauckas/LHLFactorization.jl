@@ -148,13 +148,15 @@ For one irreducible sparse `Float64` block eligible for LU, `kernel = :auto`
 looks for these pairs using stored indices, even when the initial Jacobian
 values are zero. Each local row must have exactly one off-diagonal entry.
 Its column identifies a distinct retained variable, and every retained
-variable must have a partner. Extra stored zeros count as entries.
+variable must have a partner. Each retained row must have at least two
+stored off-diagonal entries. Extra stored zeros count as entries.
 
 In paired order the shifted matrix has blocks `[P Q; R S]`, where `P` and
 `Q` are diagonal. The solver merges the column patterns of `R` and `S` once.
 For each shift it forms `S - R * inv(P) * Q` in that pattern, factors it with
 PureKLU, and recovers the local variables after solving for the retained ones.
-An unsafe local pivot, excessive multiplier or failed reduced factorization
+An unsafe local pivot, excessive growth across elimination and recovery,
+a reduced column lost to cancellation or a failed reduced factorization
 selects a fresh full-system LU for that shift. The next shift can retry
 elimination. The first fallback allocates the full LU on demand unless
 `lu_fully_preallocated = true`.
