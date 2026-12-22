@@ -662,6 +662,32 @@ end
     @test bwd(100I + J, F \ b, b) < 1.0e-14
 end
 
+@testset "low fill across stored-link and probe boundaries" begin
+    for (n, links, bidirectional, value, σ) in (
+            (576, 24, false, 0.0, 500.0), (576, 25, false, 0.0, 500.0),
+            (576, 25, false, 0.5, 550.0), (576, 48, false, 0.5, 550.0),
+            (2304, 1, true, 0.0, 44.0), (2304, 49, true, 0.5, 44.0),
+        )
+        E = sparse(1.0I, n, n)
+        C = E[:, circshift(1:n, 1)]
+        bidirectional && (C = C + C')
+        for i in 1:links
+            C[i, i + 3] = 0.5
+            C[i, i + 3] = value
+        end
+        @test nnz(C) == (bidirectional ? 2n : n) + links
+        J = [-E E; C (C - 2E)]
+        b = sin.(1.0:2n)
+        F = lhl(J)
+        for shift in (σ, σ + 10)
+            lhl_shift!(F, shift, 1.0)
+            S = only(F.schur)
+            @test isnothing(S) || (S.active && S.degree < 0)
+            @test bwd(shift * I + J, F \ b, b) < 1.0e-14
+        end
+    end
+end
+
 @testset "quadratic pencil for paired sparse shifts" begin
     # Unequal D and B distinguish column scaling from row scaling.
     m = 24
@@ -782,17 +808,18 @@ end
 _shift_bytes(F, σ) = @allocated lhl_shift!(F, σ, one(σ))
 
 @testset "preallocated first shifts and strict pivot retry" begin
-    n = 24
+    # Consecutive side lengths keep the adjacency nonsingular at σ = 1.
+    m = 16
+    n = m * (m + 1)
     E = sparse(1.0I, n, n)
-    P = E[:, circshift(1:n, 1)]
-    H(m) = spdiagm(1 => ones(m - 1), -1 => ones(m - 1))
-    C = kron(sparse(1.0I, 4, 4), H(6)) + kron(H(4), sparse(1.0I, 6, 6))
+    H(d) = spdiagm(1 => ones(d - 1), -1 => ones(d - 1))
+    C = kron(sparse(1.0I, m, m), H(m + 1)) + kron(H(m), sparse(1.0I, m + 1, m + 1))
     J = [-E E; C (C - 2E)]
     # Separate blocks are eligible for Schur elimination instead of the chain solver.
     A = blockdiag(J, J)
     b = sin.(1.0:size(A, 1))
     for T in (Float64, ComplexF64), scale in 0:2
-        opts = (; shift = T, lu_scale = scale, lu_fully_preallocated = true, lhl_max = 24)
+        opts = (; shift = T, lu_scale = scale, lu_fully_preallocated = true, lhl_max = 24, solves_per_shift = 1)
         for (s, active, pencil) in ((100.0, true, true), (3.0, true, false), (1.0, false, false))
             σ = T(s)
             _shift_bytes(lhl(A; opts...), σ)
@@ -803,6 +830,9 @@ _shift_bytes(F, σ) = @allocated lhl_shift!(F, σ, one(σ))
             @test (σ * I + A) * (F \ b) ≈ b
         end
     end
+    n = 24
+    E = sparse(1.0I, n, n)
+    P = E[:, circshift(1:n, 1)]
     J = [-E E; P (P - 2E)]
     J[1, 2] = 0.1
     _shift_bytes(lhl(J; lu_fully_preallocated = true), 1.55)

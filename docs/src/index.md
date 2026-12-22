@@ -208,14 +208,20 @@ per right-hand side. This bounds the relative truncation residual of the
 reduced system in exact arithmetic. Rounding and recovery still contribute
 to the error in the original system.
 
-When the reduced fill probe is available, the solver also compares the
-work of the polynomial with one refactorization and `solves_per_shift`
-triangular solves. Each polynomial product visits the reduced entries
-and copies a vector for each right-hand side. Reusing the direct factors
-can cost less even at a small shift, especially for many right-hand sides.
-Above `lhl_max` the solver skips the probe. It avoids repeated polynomial
-products on graphs averaging at most two off-diagonals per retained
-vertex and uses the accuracy bound on denser graphs.
+The solver compares the work of the polynomial with one refactorization
+and `solves_per_shift` triangular solves. Each polynomial product visits
+the reduced entries and copies a vector for each right-hand side. Reusing
+the direct factors can cost less even at a small shift, especially when
+there is little fill or there are many right-hand sides.
+
+The comparison uses the factor counts and multiply-adds from the reduced
+fill probe. Above `lhl_max`, the solver skips that probe. It estimates work
+from the fill reported by the reduced matrix ordering, using the mean
+factor column and row lengths. Without a fill estimate it prefers the direct
+solve. In both cases the fixed per-column cost in the estimate is capped
+at the numeric refactorization cost, so it cannot dominate when the
+factors are very sparse. Crossing the ordinary LU threshold for an extra
+stored link therefore does not by itself select the polynomial.
 
 Larger shifts and unsafe coefficient scalings take the direct Schur path.
 Both paths keep the pivot and growth checks, full LU fallback and the

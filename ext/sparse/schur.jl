@@ -10,13 +10,16 @@ mutable struct _SchurFactors{T}
 end
 
 function _schur_factors(::Type{T}, sym, shared = nothing) where {T}
-    return Union{Nothing, _SchurFactors{T}}[
-        _schur_workspace(T, sym, l, isnothing(shared) ? nothing : shared[l])
-            for l in eachindex(sym.schur)
-    ]
+    factors = Vector{Union{Nothing, _SchurFactors{T}}}(undef, sym.nlu)
+    for k in eachindex(sym.kind)
+        sym.kind[k] == KIND_LU || continue
+        l = sym.kidx[k]
+        factors[l] = _schur_workspace(T, sym, l, sym.est[k], isnothing(shared) ? nothing : shared[l])
+    end
+    return factors
 end
 
-function _schur_workspace(::Type{T}, sym, l, shared) where {T}
+function _schur_workspace(::Type{T}, sym, l, estimate, shared) where {T}
     plan = sym.schur[l]
     isnothing(plan) && return nothing
     n, nz = length(plan.kept), length(plan.rowval)
@@ -24,7 +27,12 @@ function _schur_workspace(::Type{T}, sym, l, shared) where {T}
         plan, T; scale = sym.luscale, tol = sym.lutol,
         repivot = sym.lurepivot, fully_preallocated = sym.luprealloc < 0 ? nothing : sym.luprealloc > 0
     )
-    pencil = isnothing(shared) ? _QuadraticPencil(zeros(nz), zeros(nz), Inf, Inf, sym.degree_limits[l]) : shared.pencil
+    pencil = if isnothing(shared)
+        limit = _pencil_limit(direct, estimate, sym.solves_per_shift, sym.costs)
+        _QuadraticPencil(zeros(nz), zeros(nz), Inf, Inf, limit)
+    else
+        shared.pencil
+    end
     return _SchurFactors(direct, false, pencil, -1, zeros(T, nz), zeros(T, n), zeros(T, n), zeros(T, n))
 end
 

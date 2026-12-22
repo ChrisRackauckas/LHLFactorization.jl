@@ -141,7 +141,8 @@ struct SparseLHLSymbolic
     est::Vector{BlockEstimate}
     chain::Union{Nothing, _ChainPlan}
     schur::Vector{Union{Nothing, PureKLU.SchurPlan}}
-    degree_limits::Vector{Float64}
+    solves_per_shift::Float64
+    costs::CostModel
 end
 
 """
@@ -299,7 +300,6 @@ function slhl_analyze(
     nzval = J.nzval
     chain = nothing
     plans = Union{Nothing, PureKLU.SchurPlan}[]
-    degree_limits = Float64[]
     lucolptr, lurowval, lumap, ludiag = Vector{Int}[], Vector{Int}[], Vector{Int}[], Vector{Int}[]
     @inbounds for k in 1:nblocks
         b = R[k + 1] - R[k]
@@ -381,7 +381,6 @@ function slhl_analyze(
             push!(lumap, mp)
             push!(ludiag, dg)
             push!(plans, schur)
-            push!(degree_limits, _pencil_limit(schur, e, solves_per_shift, costs))
         elseif b <= small_max
             kind[k] = KIND_SMALL
             nsmall += 1
@@ -438,7 +437,7 @@ function slhl_analyze(
     return SparseLHLSymbolic(
         n, nblocks, perm, iperm, R, kind, kidx, didx, nscalar, nsmall, nbig, nlu, sdiag,
         bmapptr, bmap, bpos, voff, goff, ioff, soff, vlen, glen, ilen, slen, maxbig, offp, offi, offmap,
-        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain, plans, degree_limits
+        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain, plans, Float64(solves_per_shift), costs
     )
 end
 
@@ -499,20 +498,29 @@ end
 # Compare only the work that differs after eliminating the local variables.
 # The direct path refactors once, then traverses both triangular factors per
 # RHS. Each polynomial product visits the reduced entries and copies the RHS.
-function _pencil_limit(plan, e, solves, costs)
-    isnothing(plan) && return -1.0
+function _pencil_limit(direct, e, solves, costs)
+    plan = direct.plan
     n, nz = length(plan.kept), length(plan.rowval)
-    if isnan(e.lu_flops)
-        # Without a fill probe, prefer direct solves on graphs averaging
-        # at most two off-diagonals per vertex, including two-way rings.
-        return nz <= 3n ? 0.0 : Inf
+    lnz, unz, flops = e.lu_lnz, e.lu_unz, e.lu_flops
+    if isnan(flops)
+        # Above lhl_max there is no numeric probe. Reuse the off-diagonal
+        # fill estimate from the ordering of the reduced matrix. Approximate
+        # Σ |L(:,i)| |U(i,:)| by the product of the mean lengths times n.
+        # This hint is optional. Stay direct if PureKLU lacks the estimate.
+        hasproperty(direct, :lu) && hasproperty(direct.lu, :symbolic) || return 0.0
+        sym = direct.lu.symbolic
+        hasproperty(sym, :lnz) && sym.lnz >= 0 || return 0.0
+        lnz = unz = sym.lnz
+        flops = lnz + unz + lnz * unz / n
     end
-    refactor = costs.lu_refactor_per_flop * e.lu_flops + costs.lu_refactor_per_col * n
+    # The per-column setup term was fitted on larger fronts. Do not let
+    # fixed overhead outweigh all numeric work on very low-fill patterns.
+    numeric = costs.lu_refactor_per_flop * flops
+    refactor = numeric + min(numeric, costs.lu_refactor_per_col * n)
     entry = solves * costs.lu_solve_per_nnz
-    direct = refactor + entry * (e.lu_lnz + e.lu_unz + n)
-    # Copying the RHS reads and writes a full vector on every product.
+    work = refactor + entry * (lnz + unz + n)
     product = entry * (nz + 2n)
-    return iszero(product) ? Inf : direct / product
+    return iszero(product) ? Inf : round(work / product)
 end
 
 # Probe fill with a strictly diagonally dominant matrix even when the
