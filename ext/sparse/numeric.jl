@@ -76,6 +76,7 @@ mutable struct SparseLHLFactorization{T, TG, WS, SH, KF} <: LinearAlgebra.Factor
     shifted::Bool
     chain::Union{Nothing, _ChainFactors}
     chain_active::Bool
+    schur::Union{Nothing, _SchurFactors{TG, KF}}
 end
 _isreduced(F::SparseLHLFactorization) = F.epoch[] > 0
 
@@ -89,6 +90,16 @@ _wstype(::Type{T}, ::Type{TG}) where {T, TG} = LHLWorkspace{T, real(T), TG}
 _shtype(::Type{TG}) where {TG} = LHLShift{TG, real(TG)}
 _kftype(::Type{TG}) where {TG} = PureKLU.KLUFactorization{TG, Int, real(TG)}
 
+function _new_lu(sym, cp, rows, w::Vector{TG}) where {TG}
+    b = length(cp) - 1
+    S = SparseMatrixCSC{TG, Int}(b, b, cp, rows, w)
+    prealloc = sym.luprealloc < 0 ? nothing : sym.luprealloc > 0
+    K = PureKLU.klu(S; full_factor = false, tol = sym.lutol, fully_preallocated = prealloc)
+    K.common.scale = Cint(sym.luscale)
+    setfield!(K, :numeric, PureKLU._alloc_numeric(TG, getfield(K, :symbolic), K.common, K.colptr))
+    return K
+end
+
 # The shift-dependent half for the LU blocks of a factorization: a PureKLU factorization per
 # block (of the shift's element type), its numeric sized by PureKLU's allocator so that the
 # first real factorization allocates nothing.
@@ -98,17 +109,14 @@ function _lu_blocks(::Type{TG}, sym::SparseLHLSymbolic) where {TG}
     luwork = Vector{Vector{TG}}(undef, sym.nlu)
     @inbounds for k in 1:sym.nblocks
         sym.kind[k] == KIND_LU || continue
-        b = sym.R[k + 1] - sym.R[k]
         l = sym.kidx[k]
         nz = length(sym.lurowval[l])
         w = zeros(TG, nz)
         luwork[l] = w
-        S = SparseMatrixCSC{TG, Int}(b, b, sym.lucolptr[l], sym.lurowval[l], w)
-        prealloc = sym.luprealloc < 0 ? nothing : sym.luprealloc > 0
-        K = PureKLU.klu(S; full_factor = false, tol = sym.lutol, fully_preallocated = prealloc)
-        K.common.scale = Cint(sym.luscale)
-        setfield!(K, :numeric, PureKLU._alloc_numeric(TG, getfield(K, :symbolic), K.common, K.colptr))
-        lu[l] = K
+        # Allocate the full fallback only if a shift rejects the Schur complement.
+        if isnothing(sym.schur) || sym.luprealloc > 0
+            lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
+        end
     end
     return lu, luwork
 end
@@ -158,7 +166,7 @@ function SparseLHLFactorization(J::SparseMatrixCSC{T}, sym::SparseLHLSymbolic; s
         zeros(T, length(sym.offmap)), zeros(TG, n), zeros(TG, n), zeros(TG, maxsmall + 4),
         Matrix{TG}(undef, 0, 0), Matrix{TG}(undef, 0, 0),
         zeros(TG, 4 * max(maxsmall, sym.maxbig) + 8), Matrix{TG}(undef, 0, 0),
-        thread, sworks, bigAs, schunks, rchunks, zero(TG), zero(TG), 0, Ref(0), 0, false, _chain_factors(sym.chain, TG), false
+        thread, sworks, bigAs, schunks, rchunks, zero(TG), zero(TG), 0, Ref(0), 0, false, _chain_factors(sym.chain, TG), false, _schur_factors(TG, sym)
     )
 end
 
@@ -196,7 +204,7 @@ function SparseLHLFactorization(F::SparseLHLFactorization{T}; shift::Type{TG} = 
         F.offx, zeros(TG, n), zeros(TG, n), zeros(TG, length(F.swork)),
         Matrix{TG}(undef, 0, 0), Matrix{TG}(undef, 0, 0),
         zeros(TG, length(F.mwork)), Matrix{TG}(undef, 0, 0),
-        F.thread, sworks, F.bigAs, copy(F.shift_chunks), copy(F.reduce_chunks), zero(TG), zero(TG), 0, F.epoch, 0, false, _chain_factors(sym.chain, TG), false
+        F.thread, sworks, F.bigAs, copy(F.shift_chunks), copy(F.reduce_chunks), zero(TG), zero(TG), 0, F.epoch, 0, false, _chain_factors(sym.chain, TG), false, _schur_factors(TG, sym)
     )
 end
 
@@ -284,6 +292,9 @@ function slhl_reduce!(F::SparseLHLFactorization{T}, J::SparseMatrixCSC) where {T
     F.epoch[] += 1
     F.shifted = false
     F.chain_active = false
+    if !isnothing(F.schur)
+        F.schur.active = false
+    end
     return F
 end
 
@@ -463,6 +474,9 @@ function slhl_shift!(F::SparseLHLFactorization{T, TG}, σ, τ) where {T, TG}
     τ = convert(TG, τ)
     if F.luepoch != F.epoch[]
         fill!(F.lufactored, false)     # the LU blocks' values changed: pivot afresh
+        if !isnothing(F.schur)
+            F.schur.active = false
+        end
         F.luepoch = F.epoch[]
     end
     F.σ = σ
@@ -500,7 +514,15 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
         F.chain_active = _chain_shift!(F.chain, base, F)::Bool
         F.chain_active && return 0
     end
+    C = F.schur
+    if !isnothing(C)
+        C.active = _schur_shift!(C, base, sym, σ, τ, C.active)
+        C.active && return 0
+    end
     w = F.luwork[l]
+    if !isassigned(F.lu, l)
+        F.lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
+    end
     K = F.lu[l]
     dg = sym.ludiag[l]
     @inbounds @simd for p in eachindex(w)
@@ -509,12 +531,19 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     @inbounds for j in eachindex(dg)
         w[dg[j]] += σ
     end
-    if F.lufactored[l]
+    info, healthy = _factor_lu!(K, w, F.lufactored[l], sym.lurepivot)
+    # Rejected shifts may need entirely different pivots.
+    F.lufactored[l] = isnothing(F.chain) && isnothing(C) && healthy
+    return info
+end
+
+function _factor_lu!(K, w, reuse, tol)
+    if reuse
         PureKLU.klu!(K, w; check = false, allowsingular = true)
         # Check the new factors before returning this shift to the caller.
         # Healthy pivots at the previous shift can now be nearly zero.
-        if K.common.status == PureKLU.KLU_OK && _healthy_pivots(K, sym.lurepivot)
-            return 0
+        if K.common.status == PureKLU.KLU_OK && _healthy_pivots(K, tol)
+            return 0, true
         end
     end
     K.nzval = w
@@ -527,15 +556,11 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     # would happily refactor and report OK), and not one chosen on a numerically singular
     # matrix (tiny pivots, status OK) — min|U_ii| / max|U_ii| below `lurepivot` re-pivots next
     # time as well.
-    # Two rejected chain shifts may need entirely different pivots, even
-    # when the first factorization was healthy.
-    F.lufactored[l] = F.chain === nothing && status == PureKLU.KLU_OK &&
-        _healthy_pivots(K, sym.lurepivot)
     if status == PureKLU.KLU_SINGULAR
         c = Int(K.common.singular_col)
-        return c >= 0 ? c + 1 : 1
+        return (c >= 0 ? c + 1 : 1), false
     end
-    return 0
+    return 0, status == PureKLU.KLU_OK && _healthy_pivots(K, tol)
 end
 
 # min|U_ii| / max|U_ii| of a PureKLU numeric (the diagonal of U is stored separately), an
@@ -620,6 +645,9 @@ function _ldiv_same!(x::AbstractVector, F::SparseLHLFactorization{T, TG}) where 
         if F.chain_active
             _chain_solve!(x, F.chain)
             return x
+        end
+        if !isnothing(F.schur) && F.schur.active
+            return _schur_solve!(x, F.schur)
         end
         if sym.kind[1] == KIND_LU && !(x isa StridedVector && stride(x, 1) == 1)
             # PureKLU requires contiguous storage even on fallback shifts.

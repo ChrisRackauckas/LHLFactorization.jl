@@ -431,3 +431,107 @@ end
         @test A * (F \ [b 2b]) ≈ [b 2b]
     end
 end
+
+@testset "sparse elimination of paired variables" begin
+    # Positions and velocities on a grid. The two lower blocks have
+    # different patterns, and the position diagonal is implicit.
+    m = 12
+    n = m^2
+    D = spdiagm(-1 => ones(m - 1), 0 => fill(-2.0, m), 1 => ones(m - 1))
+    E = sparse(1.0I, m, m)
+    H, V = kron(E, D), kron(D, E)
+    Z = spzeros(n, n)
+    Q = spdiagm(0 => collect(range(0.5, 1.0; length = n)))
+    J = [Z Q; (H - I) (V - I)]
+    rng = MersenneTwister(118)
+    p = randperm(rng, 2n)
+    B = randn(rng, 2n, 3)
+    b = complex.(B[:, 1], B[:, 2])
+    ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
+    for A in (J, SparseMatrixCSC{Float64, Int32}(J[p, p]))
+        F = lhl(A; lhl_max = 24)
+        @test F.schur !== nothing && isnothing(F.chain)
+        @test length(F.schur.values) == nnz(H + V)
+        check(A, F; shifts = ((2.0, -0.1), (3.0, -0.1), (1.0, 0.0)))
+        @test !isassigned(F.lu, 1)
+        G = ext.SparseLHLFactorization(F; shift = ComplexF64)
+        @test G.schur.plan === F.schur.plan
+        @test G.schur.lu !== F.schur.lu
+        lhl_shift!(G, 1 + 2im, -0.2im)
+        @test G.schur.active && !lhl_chain_active(G)
+        @test ((1 + 2im) * I - 0.2im * A) * (G \ B) ≈ B
+        # The unshifted matrix is invertible but has zero local pivots.
+        for (σ, active) in ((2.0, true), (0.0, false), (1.0e-14, false), (3.0, true))
+            lhl_shift!(F, σ, 1.0)
+            W = σ * I + A
+            @test issuccess(F) && F.schur.active == active
+            @test !lhl_chain_active(F)
+            @test W * (F \ B) ≈ B
+            @test W * (F \ b) ≈ b
+            dest = view(zeros(4n), 1:2:4n)
+            ldiv!(dest, F, B[:, 1])
+            @test W * dest ≈ B[:, 1]
+        end
+        @test isassigned(F.lu, 1)
+        # Reuse the symbolic plan across a shared numeric refresh.
+        A2 = copy(A)
+        nonzeros(A2) .*= 0.5
+        lhl!(G, A2)
+        @test !G.schur.active
+        lhl_shift!(F, 2.0, -1.0)
+        @test F.schur.active
+        @test (2I - A2) * (F \ b) ≈ b
+        lhl_shift!(G, 2.0im, 1.0)
+        @test (2im * I + A2) * (G \ B) ≈ B
+        lhl_shift!(F, 0.0, 0.0)
+        @test !issuccess(F) && !F.schur.active
+        @test lhl(A; kernel = :lu).schur === nothing
+    end
+    # Make the reduced matrix exactly singular at a nonzero shift while
+    # retaining the full grid pattern. The next shift can still recover.
+    A = copy(J)
+    nonzeros(A) .= 0
+    for i in 1:n
+        A[i, n + i] = A[n + i, i] = 1.0
+    end
+    F = lhl(A; lhl_max = 24)
+    lhl_shift!(F, 1.0, 1.0)
+    @test !F.schur.active && !issuccess(F)
+    lhl_shift!(F, 2.0, 1.0)
+    @test F.schur.active && issuccess(F)
+    @test (2I + A) * (F \ B) ≈ B
+    # Symbolic selection must work before the integrator fills in J.
+    proto = copy(J)
+    fill!(nonzeros(proto), 0.0)
+    F = lhl(proto)
+    @test F.schur !== nothing
+    lhl!(F, J)
+    lhl_shift!(F, 2.0, -0.5)
+    @test F.schur.active && (2I - 0.5J) * (F \ B) ≈ B
+
+    # Nonuniform local diagonals and shifts that cancel just one pivot.
+    J[1, 1] = -1.0
+    F = lhl(J; lu_fully_preallocated = true)
+    @test isassigned(F.lu, 1)
+    for (σ, active) in ((3.0, true), (nextfloat(1.0), false), (2.0, true))
+        lhl_shift!(F, σ, 1.0)
+        @test F.schur.active == active
+        @test (σ * I + J) * (F \ B) ≈ B
+    end
+
+    # q*v would overflow before division by the equally large pivot.
+    M = sparse(1.0I, n, n)
+    A = [1.0e308M 1.0e308M; -M (M - H - V)]
+    F = lhl(A)
+    lhl_shift!(F, 0.0, 1.0)
+    v = fill(2.0, n)
+    @test F.schur.active
+    @test F \ [zeros(n); (2M - H - V) * v] ≈ [-v; v]
+
+    # Two local rows sharing the same partner do not form diagonal Q.
+    P = copy(J)
+    P[1, n + 1] = 0.0
+    P[1, n + 2] = 1.0
+    dropzeros!(P)
+    @test lhl(P; lhl_max = 24).schur === nothing
+end

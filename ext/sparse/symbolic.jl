@@ -140,6 +140,7 @@ struct SparseLHLSymbolic
     lurepivot::Float64             # an LU block's pivot sequence is reused only while min|U|/max|U| exceeds this
     est::Vector{BlockEstimate}
     chain::Union{Nothing, _ChainPlan}
+    schur::Union{Nothing, _SchurPlan}
 end
 
 """
@@ -166,9 +167,12 @@ block triangular form (strongly connected components of `J`'s digraph, the BTF o
     [`lhl_step_ns`](@ref), [`lu_step_ns`](@ref).  A block larger than `lhl_max` is never
     given the dense kernel by `:auto` (its `O(b³)` reduction and `O(b²)` storage are what
     that would cost); `kernel = :lhl` forces it regardless.
-    For a single LU block with a chain of paired variables, real `Float64` shifts
-    first try block elimination. Each rejected shift uses fresh LU pivots.
-    `kernel = :lu` bypasses this specialization.
+    For a single irreducible `Float64` block eligible for LU, detect pairs
+    before probing values. Each local equation must have one off-diagonal
+    entry pointing to its own distinct retained variable. Real shifts on a
+    supported chain use block elimination first. Other paired graphs use a
+    sparse Schur complement. Rejected shifts use fresh full-system pivots.
+    `kernel = :lu` bypasses both specializations.
 
 `solves_per_shift` is how many right-hand sides a shift serves before the next shift, and
 `shifts_per_reduce` how many shifts a reduction serves before `J` changes: an implicit ODE
@@ -190,7 +194,10 @@ shift allocates nothing" property is exact for genuinely sparse blocks and for `
 sends near-dense blocks to the dense kernel), and holds from the second shift on otherwise;
 `lu_fully_preallocated = true` makes even the first shift allocation-free.
 
-Except for chain fallback, an LU block can reuse a healthy factorization's pivots on the
+The first fallback from sparse Schur elimination also allocates the full LU unless
+`lu_fully_preallocated = true`.
+
+Except for full-system fallback, an LU block can reuse a healthy factorization's pivots on the
 next shift. If refactorization encounters a zero pivot or `min|U_ii| / max|U_ii| ≤ lu_repivot`,
 the current shift retries with fresh pivots. These replacement pivots are also eligible for
 reuse if healthy. The default `lu_repivot` is `eps^(3/4)`, about `10⁻¹²` for `Float64`.
@@ -282,6 +289,11 @@ function slhl_analyze(
     nscalar = nsmall = nbig = nlu = 0
     sdiag = Int[]
     nzval = J.nzval
+    # A single component preserves the input ordering. Recognize pairs
+    # before probing values: an ODE cache may start with a zero prototype.
+    pairing = if kernel === :auto && T === Float64 && nblocks == 1 && (n >= lu_min || n > lhl_max)
+        _schur_pairs(colptr, rowval)
+    end
     @inbounds for k in 1:nblocks
         b = R[k + 1] - R[k]
         if b == 1
@@ -299,7 +311,7 @@ function slhl_analyze(
         lhl_cost = lhl_step_ns(costs, b; solves_per_shift, shifts_per_reduce, factors = lhl_mul)
         uselu = false
         e = BlockEstimate(b, lhl_cost, NaN, NaN, NaN, NaN)
-        if kernel == :lu || (kernel == :auto && b > lhl_max)
+        if kernel == :lu || !isnothing(pairing) || (kernel == :auto && b > lhl_max)
             uselu = true
         elseif kernel == :auto && b >= lu_min
             if b >= 128 && _narrow_band(b, erow, ecol, eptr[k], eptr[k + 1] - 1)
@@ -386,13 +398,17 @@ function slhl_analyze(
     end
     bmapptr[ndense + 1] = length(bmap) + 1
 
-    chain = if kernel === :auto && T === Float64 && nblocks == nlu == 1
-        _chain_plan(lucolptr[1], lurowval[1])
+    chain = schur = nothing
+    if kernel === :auto && T === Float64 && nblocks == nlu == 1
+        chain = _chain_plan(lucolptr[1], lurowval[1])
+        if isnothing(chain) && !isnothing(pairing)
+            schur = _schur_plan(lucolptr[1], lurowval[1], pairing)
+        end
     end
     return SparseLHLSymbolic(
         n, nblocks, perm, iperm, R, kind, kidx, didx, nscalar, nsmall, nbig, nlu, sdiag,
         bmapptr, bmap, bpos, voff, goff, ioff, soff, vlen, glen, ilen, slen, maxbig, offp, offi, offmap,
-        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain
+        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain, schur
     )
 end
 

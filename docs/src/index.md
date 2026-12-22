@@ -135,3 +135,31 @@ can use block elimination again. Query [`lhl_chain_active`](@ref) after each
 shift to distinguish the two paths. Use `kernel = :lu` to force PureKLU throughout.
 As with other sparse inputs, use `lhl!(F, J)` to refresh values on the same pattern
 and call `lhl(J)` again if the stored pattern changes.
+
+## Sparse Schur elimination on a mesh
+
+The same local pairing works on a two-dimensional spring mesh. Each position
+equation depends only on its own position and velocity. The velocity equations
+can couple to any other nodes. A simultaneous permutation of equations and
+variables preserves the pairing, so the input can use either field ordering,
+node ordering or an arbitrary permutation.
+
+For one irreducible sparse `Float64` block eligible for LU, `kernel = :auto`
+looks for these pairs using stored indices, even when the initial Jacobian
+values are zero. Each local row must have exactly one off-diagonal entry.
+Its column identifies a distinct retained variable, and every retained
+variable must have a partner. Extra stored zeros count as entries.
+
+In paired order the shifted matrix has blocks `[P Q; R S]`, where `P` and
+`Q` are diagonal. The solver merges the column patterns of `R` and `S` once.
+For each shift it forms `S - R * inv(P) * Q` in that pattern, factors it with
+PureKLU, and recovers the local variables after solving for the retained ones.
+An unsafe local pivot, excessive multiplier or failed reduced factorization
+selects a fresh full-system LU for that shift. The next shift can retry
+elimination. The first fallback allocates the full LU on demand unless
+`lu_fully_preallocated = true`.
+
+The existing chain solver takes priority on supported chains.
+[`lhl_chain_active`](@ref) remains false for sparse Schur solves, so a caller
+that skips refinement on a successful chain solve still refines on a mesh.
+Use `kernel = :lu` to force full sparse LU for comparison.
