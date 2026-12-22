@@ -213,6 +213,37 @@ end
     @test isnothing(lhl(chain_matrix(m, 9); lhl_max = 24).chain)
 end
 
+@testset "sparse paired chains stay on LU" begin
+    # Eight bound and mobile species per cell. Only one species diffuses.
+    m = 17
+    J = spzeros(16m, 16m)
+    for i in 0:(m - 1), r in 1:8
+        k = 16i + r
+        J[k, k] = -1.0
+        J[k + 8, k + 8] = -4.0
+        J[k, k + 8] = J[k + 8, k] = 1.0
+        r > 1 && (J[k + 8, k + 7] = J[k + 7, k + 8] = 0.2)
+        i > 0 && r == 1 && (J[k + 8, k - 8] = J[k - 8, k + 8] = 0.1)
+    end
+    p = vec(permutedims(reshape(1:(16m), 16, m)))
+    for A in (J, J[p, p]), cutoff in (24, 4096)
+        F = lhl(A; lhl_max = cutoff)
+        @test isnothing(F.chain)
+        @test F.sym.nlu == 1
+        check(A, F; shifts = ((0.81, -0.1), (0.82, -0.1)))
+    end
+    # Diagonal neighbor blocks from diffusion of all eight species.
+    for i in 1:(m - 1), r in 2:8
+        k = 16i + r
+        J[k + 8, k - 8] = J[k - 8, k + 8] = 0.1
+    end
+    for A in (J, J[p, p])
+        F = lhl(A; lhl_max = 24)
+        lhl_shift!(F, 0.81, -0.1)
+        @test lhl_chain_active(F)
+    end
+end
+
 @testset "pivoting inside a reduced block" begin
     J = chain_matrix(17, 2)
     fill!(nonzeros(J), 0.0)

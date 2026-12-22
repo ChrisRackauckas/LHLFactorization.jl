@@ -119,7 +119,9 @@ checks for a chain of cells with `q` local variables followed by `q` coupled
 variables, for `q` from 1 through 8. The entries may be ordered by cell or by
 field. Each local equation can involve only its own variable and its partner in
 the same cell. The remaining equations may couple to every variable in that cell
-and either immediate neighbor.
+and either immediate neighbor. The solver keeps sparse LU when adjacent cells share
+fewer than `2q` stored entries per interface on average, counting both directions.
+This avoids forming dense blocks when only a few species diffuse.
 
 For example, the three positions in a mechanical chain pair with three velocities.
 In a one-dimensional reaction–diffusion model, each locally bound species can
