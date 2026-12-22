@@ -38,7 +38,7 @@ factorization is solved by channels.  See the keyword arguments of [`lhl`](@ref)
 module LHLFactorizationSparseExt
 
 using LHLFactorization: LHLFactorization, LHLWorkspace, LHLShift, lhl_reduce!, lhl_shift!, lhl_ldiv!
-import LHLFactorization: lhl, lhl!, lhl_shift!, lhl_ldiv!, lhl_refine!, lhl_isreduced
+import LHLFactorization: lhl, lhl!, lhl_shift!, lhl_ldiv!, lhl_refine!, lhl_isreduced, lhl_chain_active
 using LinearAlgebra: LinearAlgebra, checksquare, mul!, ldiv!
 using SparseArrays: SparseArrays, SparseMatrixCSC, nnz
 using PureKLU: PureKLU
@@ -86,5 +86,7 @@ lhl_refine!(x::AbstractVector, A, b::AbstractVector, F::SparseLHLFactorization, 
     slhl_refine!(x, A, b, F, steps)
 
 lhl_isreduced(F::SparseLHLFactorization) = F.epoch[] > 0
+lhl_chain_active(F::SparseLHLFactorization) =
+    F.chain_active && LinearAlgebra.issuccess(F) && F.luepoch == F.epoch[]
 
 end # module

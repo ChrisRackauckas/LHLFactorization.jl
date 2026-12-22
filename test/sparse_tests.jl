@@ -163,6 +163,11 @@ end
     J = btf_matrix([1, 3, 5, 30, 4])       # reducible: several blocks
     F = lhl(J)
     @test lhl_isreduced(F)
+    lhl_shift!(F, 2.0, -0.1)
+    @test !lhl_chain_active(F)
+    dense = lhl(Matrix(J))
+    lhl_shift!(dense, 2.0, -0.1)
+    @test !lhl_chain_active(dense)
 end
 
 @testset "Int32 indices and Float32" begin
@@ -197,40 +202,45 @@ end
     for A in (J, SparseMatrixCSC{Float64, Int32}(J[p, p]))
         F = lhl(A; lhl_max = 24)
         @test F.chain !== nothing
+        @test !lhl_chain_active(F)
         check(A, F; shifts = ((-20.0, 1.0), (2.0, -0.1), (2.0, 0.0)))
-        @test F.chain_active
+        @test lhl_chain_active(F)
         lhl_shift!(F, 2.0, -0.1)
         W = 2I - 0.1A
         @test W * (F \ B) ≈ B
         @test W * (F \ b) ≈ b
         G = E.SparseLHLFactorization(F)
         lhl_shift!(G, -1.0, 0.2)
-        @test G.chain_active && G.chain !== F.chain
+        @test lhl_chain_active(G) && G.chain !== F.chain
         @test (0.2A - I) * (G \ B) ≈ B
         @test W * (F \ B) ≈ B
         H = E.SparseLHLFactorization(F; shift = ComplexF64)
         lhl_shift!(H, 2.0im, 1.0)
         @test H.chain === nothing
+        @test !lhl_chain_active(H)
         @test (2.0im * I + A) * (H \ b) ≈ b
 
         # A zero position pivot needs pivoting even though A is invertible.
         for σ in (0.0, 1.0e-14)
             lhl_shift!(F, σ, 1.0)
-            @test !F.chain_active && issuccess(F)
+            @test !lhl_chain_active(F) && issuccess(F)
             @test (σ * I + A) * (F \ B) ≈ B
         end
         lhl_shift!(F, 1.0e110, 1.0e109)
-        @test F.chain_active
+        @test lhl_chain_active(F)
         @test (1.0e110 * I + 1.0e109A) * (F \ B) ≈ B
 
         Z = copy(A)
         fill!(nonzeros(Z), 0.0)
         lhl!(F, Z)
+        @test !lhl_chain_active(F)
+        # G shares the reduction, but its shift still belongs to the old values.
+        @test !lhl_chain_active(G)
         lhl_shift!(F, 0.0, 1.0)
-        @test !issuccess(F) && !F.chain_active
+        @test !issuccess(F) && !lhl_chain_active(F)
         lhl!(F, A)
         lhl_shift!(F, 2.0, -0.1)
-        @test F.chain_active
+        @test lhl_chain_active(F)
         @test W * (F \ B) ≈ B
     end
     # The first reduced velocity block is singular, but it couples to its
@@ -243,11 +253,11 @@ end
     end
     F = lhl(A; lhl_max = 24)
     lhl_shift!(F, 1.0, 1.0)
-    @test !F.chain_active && issuccess(F)
+    @test !lhl_chain_active(F) && issuccess(F)
     @test (I + A) * (F \ B) ≈ B
     lhl!(F, J)
     lhl_shift!(F, 1.0, 1.0)
-    @test F.chain_active
+    @test lhl_chain_active(F)
     @test (I + J) * (F \ B) ≈ B
     @test lhl(J; kernel = :lu).chain === nothing
     @test lhl(Float32.(J); lhl_max = 24).chain === nothing
@@ -277,7 +287,7 @@ end
     b[4:6] .= (1.0, 2.0, 3.0)
     F = lhl(J)
     lhl_shift!(F, 1.0, 1.0)
-    @test issuccess(F) && !F.chain_active
+    @test issuccess(F) && !lhl_chain_active(F)
     @test bwd(A, F \ b, b) < 1.0e-10
     @test A * (F \ [b 2b]) ≈ [b 2b]
     J = chain_matrix(24)
@@ -286,7 +296,7 @@ end
     x = view(data, 1:2:288)
     for σ in (2.0, 0.0, 2.0)
         lhl_shift!(F, σ, 1.0)
-        @test F.chain_active == !iszero(σ)
+        @test lhl_chain_active(F) == !iszero(σ)
         lhl_ldiv!(copyto!(x, b), F)
         @test bwd(σ * I + J, x, b) < 1.0e-10
         @test all(isone, data[2:2:end])
@@ -307,7 +317,7 @@ end
     for σ in (1.0e-5, 2.0)
         A = σ * I + J
         lhl_shift!(F, σ, 1.0)
-        @test issuccess(F) && F.chain_active == (σ == 2.0)
+        @test issuccess(F) && lhl_chain_active(F) == (σ == 2.0)
         @test bwd(A, F \ b, b) < 1.0e-10
         @test A * (F \ [b 2b]) ≈ [b 2b]
     end

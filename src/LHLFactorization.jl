@@ -55,7 +55,7 @@ using LinearAlgebra: checksquare, mul!
 
 export LHLWorkspace, LHLShift, lhl, lhl!, lhl_reduce!, lhl_shift!, lhl_ldiv!, lhl_refine!,
     lhl_ldivH!, lhl_refineH!, applyZ!, applyZinv!, applyZH!, applyZinvH!,
-    lhl_isreduced
+    lhl_isreduced, lhl_chain_active
 
 # The complex element types with explicit-vector kernels (planar shift state, interleaved
 # real-view reduction kernels, planar solve sweeps).
@@ -4822,6 +4822,16 @@ caches a reduction across shifts — LinearSolve.jl's `LHLFactorization` — ask
 whether it must re-reduce.
 """
 lhl_isreduced(ws::LHLWorkspace) = ws.reduced
+
+"""
+    lhl_chain_active(F) -> Bool
+
+Whether the current shift uses the guarded block-tridiagonal solve for mechanical
+chains. Query after [`lhl_shift!`](@ref). A rejected shift uses pivoted LU and
+returns `false` here, even if the previous shift used block elimination. Dense
+workspaces and factorizations without a current shift also return `false`.
+"""
+lhl_chain_active(::LHLWorkspace) = false
 
 # Compile the serial paths for both float types into the package image
 # (`ccall(:jl_generating_output)`: only while precompiling): the unblocked and the blocked

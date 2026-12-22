@@ -124,6 +124,7 @@ For a real `Float64` matrix and shift, the solver eliminates the positions and
 factors the resulting block-tridiagonal velocity system with 3×3 blocks. Loading a
 shift and solving each right-hand side both take linear time in the number of nodes.
 A small pivot or excessive growth sends that shift to PureKLU. The next shift
-can use block elimination again. Use `kernel = :lu` to force PureKLU throughout.
+can use block elimination again. Query [`lhl_chain_active`](@ref) after each
+shift to distinguish the two paths. Use `kernel = :lu` to force PureKLU throughout.
 As with other sparse inputs, use `lhl!(F, J)` to refresh values on the same pattern
 and call `lhl(J)` again if the stored pattern changes.

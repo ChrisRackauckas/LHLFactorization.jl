@@ -49,4 +49,5 @@ applyZinvH!
 
 ```@docs
 lhl_isreduced
+lhl_chain_active
 ```
