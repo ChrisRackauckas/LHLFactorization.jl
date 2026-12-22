@@ -623,19 +623,53 @@ end
     end
 end
 
+@testset "paired sparse shifts account for the work per RHS" begin
+    # Compare identical shifts on a directed cycle and a mesh, with and
+    # without the reduced LU probe. The cycle has almost no fill.
+    m = 40
+    n = m^2
+    P, E = sparse(1.0I, m, m), sparse(1.0I, n, n)
+    H = spdiagm(1 => ones(m - 1), -1 => ones(m - 1))
+    mesh = kron(P, H) + kron(H, P)
+    cycle = E[:, circshift(1:n, 1)]
+    b = sin.(1.0:2n)
+    for (C, use_pencil) in ((cycle, false), (mesh, true))
+        J = [-E E; C (C - 2E)]
+        for lhl_max in (24, 4096)
+            F = lhl(J; lhl_max)
+            lhl_shift!(F, 100.0, 1.0)
+            if use_pencil
+                @test only(F.schur).active && only(F.schur).degree > 0
+            else
+                @test isnothing(only(F.schur))
+            end
+            @test bwd(100I + J, F \ b, b) < 1.0e-14
+        end
+    end
+    # More solves amortize the direct factorization on the same mesh.
+    J = [-E E; mesh (mesh - 2E)]
+    F = lhl(J; solves_per_shift = 32)
+    lhl_shift!(F, 100.0, 1.0)
+    @test only(F.schur).active && only(F.schur).degree < 0
+    @test bwd(100I + J, F \ b, b) < 1.0e-14
+end
+
 @testset "quadratic pencil for paired sparse shifts" begin
     # Unequal D and B distinguish column scaling from row scaling.
-    n = 48
+    m = 24
+    n = m^2
     rng = MersenneTwister(63)
     E = sparse(1.0I, n, n)
-    C = E[:, circshift(1:n, 1)]
+    P = sparse(1.0I, m, m)
+    H = spdiagm(1 => ones(m - 1), -1 => ones(m - 1))
+    C = kron(P, H) + kron(H, P)
     D = spdiagm(0 => rand(rng, n))
     B = spdiagm(0 => 1 .+ rand(rng, n))
-    J = [D B; (C - 2E) (C' - E)]
+    J = [D B; (C - 2E) (C - E)]
     perm = randperm(rng, 2n)
     A = SparseMatrixCSC{Float64, Int32}(J[perm, perm])
     b = randn(rng, 2n, 3)
-    F = lhl(A; lhl_max = 24)
+    F = lhl(A; solves_per_shift = 1)
     ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
     G = ext.SparseLHLFactorization(F; shift = ComplexF64)
     @test F.schur[1].pencil === G.schur[1].pencil
@@ -663,7 +697,7 @@ end
     # A product R*B can underflow even though the scaled contribution
     # z²*R*B is order one. This shift must use direct elimination.
     A = 1.0e-200 * [spzeros(n, n) E; (C - 2E) (0.0C)]
-    F = lhl(A; lhl_max = 24)
+    F = lhl(A; solves_per_shift = 1)
     lhl_shift!(F, 1.0e-200, 1.0)
     @test F.schur[1].degree < 0 && issuccess(F)
     @test (1.0e-200I + A) * (F \ b) ≈ b
@@ -672,7 +706,8 @@ end
 @testset "SchurKLU on paired LHL blocks" begin
     n = 13
     E = sparse(1.0I, n, n)
-    C = E[:, circshift(1:n, -1)]
+    P = E[:, circshift(1:n, 1)]
+    C = P + 0.125P'
     J = [spzeros(n, n) E; C (1.2E - 0.001C)]
     F = lhl(J; lhl_max = 24)
     @test F.schur[1].direct isa PureKLU.SchurKLU
@@ -686,7 +721,7 @@ end
     end
     for scale in (0, 2)
         J = [spzeros(n, n) 49E; 49E 0.001 * (E + C)]
-        J[n + 1, n + 1] = J[n + 1, 2n] = 0.0
+        J[n + 1, n + 1] = J[n + 1, n + 2] = J[n + 1, 2n] = 0.0
         F = lhl(J; lu_scale = scale, lhl_max = 24)
         for σ in (49.0, 50.0, 49.0)
             lhl_shift!(F, σ, 1.0)
@@ -715,7 +750,8 @@ end
 @testset "independent Schur solves in a block triangular system" begin
     n = 24
     E = sparse(1.0I, n, n)
-    C = E[:, circshift(1:n, -1)]
+    P = E[:, circshift(1:n, 1)]
+    C = P + 0.125P'
     A = [-E E; C (C - 2E)]
     B = [E E; C (C - 2E)]
     J = [A sparse(1.0I, 2n, 2n); spzeros(2n, 2n) B]
@@ -740,7 +776,8 @@ _shift_bytes(F, σ) = @allocated lhl_shift!(F, σ, one(σ))
 @testset "preallocated first shifts and strict pivot retry" begin
     n = 24
     E = sparse(1.0I, n, n)
-    C = E[:, circshift(1:n, 1)]
+    P = E[:, circshift(1:n, 1)]
+    C = P + 0.125P'
     J = [-E E; C (C - 2E)]
     # Separate blocks are eligible for Schur elimination instead of the chain solver.
     A = blockdiag(J, J)
@@ -757,6 +794,7 @@ _shift_bytes(F, σ) = @allocated lhl_shift!(F, σ, one(σ))
             @test (σ * I + A) * (F \ b) ≈ b
         end
     end
+    J = [-E E; P (P - 2E)]
     J[1, 2] = 0.1
     _shift_bytes(lhl(J; lu_fully_preallocated = true), 1.55)
     F = lhl(J; lu_fully_preallocated = true)
@@ -768,7 +806,8 @@ end
 @testset "simultaneous lazy Schur fallbacks" begin
     n, blocks = 64, 320
     E = sparse(1.0I, n, n)
-    C = E[:, circshift(1:n, 1)]
+    P = E[:, circshift(1:n, 1)]
+    C = P + 0.125P'
     J = kron(sparse(1.0I, blocks, blocks), [-E E; C (C - 2E)])
     F = lhl(J; thread = true, lhl_max = 24)
     if Threads.nthreads() > 1

@@ -141,6 +141,7 @@ struct SparseLHLSymbolic
     est::Vector{BlockEstimate}
     chain::Union{Nothing, _ChainPlan}
     schur::Vector{Union{Nothing, PureKLU.SchurPlan}}
+    degree_limits::Vector{Float64}
 end
 
 """
@@ -298,6 +299,7 @@ function slhl_analyze(
     nzval = J.nzval
     chain = nothing
     plans = Union{Nothing, PureKLU.SchurPlan}[]
+    degree_limits = Float64[]
     lucolptr, lurowval, lumap, ludiag = Vector{Int}[], Vector{Int}[], Vector{Int}[], Vector{Int}[]
     @inbounds for k in 1:nblocks
         b = R[k + 1] - R[k]
@@ -319,7 +321,13 @@ function slhl_analyze(
             block = _block_csc(b, erow, ecol, enz, eptr[k], eptr[k + 1] - 1)
             cp, rv, _ = block
             nblocks == 1 && (chain = _chain_plan(cp, rv))
-            isnothing(chain) && (schur = PureKLU.schur_plan(cp, rv))
+            if isnothing(chain)
+                schur = PureKLU.schur_plan(cp, rv)
+                # With only one off-diagonal per retained vertex, the
+                # irreducible graph is a cycle. Full LU already has linear
+                # fill and avoids a separate elimination and recovery pass.
+                !isnothing(schur) && length(schur.rowval) <= b && (schur = nothing)
+            end
         end
         uselu = false
         e = BlockEstimate(b, lhl_cost, NaN, NaN, NaN, NaN)
@@ -368,6 +376,7 @@ function slhl_analyze(
             push!(lumap, mp)
             push!(ludiag, dg)
             push!(plans, schur)
+            push!(degree_limits, _pencil_limit(schur, e, solves_per_shift, costs))
         elseif b <= small_max
             kind[k] = KIND_SMALL
             nsmall += 1
@@ -424,7 +433,7 @@ function slhl_analyze(
     return SparseLHLSymbolic(
         n, nblocks, perm, iperm, R, kind, kidx, didx, nscalar, nsmall, nbig, nlu, sdiag,
         bmapptr, bmap, bpos, voff, goff, ioff, soff, vlen, glen, ilen, slen, maxbig, offp, offi, offmap,
-        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain, plans
+        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain, plans, degree_limits
     )
 end
 
@@ -480,6 +489,20 @@ function _probe_block(::Type{T}, b::Int, block, nzval, probe, luscale::Int, luto
     PureKLU.klu_factor!(K; check = false, allowsingular = true)
     K.common.status == PureKLU.KLU_OK || return (NaN, NaN, NaN)
     return _klu_stats(K)
+end
+
+# Compare only the work that differs after eliminating the local variables.
+# The direct path refactors once, then traverses both triangular factors per
+# RHS. Each polynomial product visits the reduced entries and copies the RHS.
+function _pencil_limit(plan, e, solves, costs)
+    isnothing(plan) && return -1.0
+    n, nz = length(plan.kept), length(plan.rowval)
+    isnan(e.lu_flops) && return Inf  # no probe above lhl_max
+    refactor = costs.lu_refactor_per_flop * e.lu_flops + costs.lu_refactor_per_col * n
+    entry = solves * costs.lu_solve_per_nnz
+    direct = refactor + entry * (e.lu_lnz + e.lu_unz + n)
+    product = entry * (nz + n)
+    return iszero(product) ? Inf : direct / product
 end
 
 # Probe fill with a strictly diagonally dominant matrix even when the

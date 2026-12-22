@@ -8,6 +8,7 @@ mutable struct _QuadraticPencil
     quadratic::Vector{Float64}
     norm1::Float64
     norm2::Float64
+    degree_limit::Float64
 end
 
 function _pencil_reduce!(C, base, dg)
@@ -51,6 +52,7 @@ function _pencil_degree(A, z)
     while err > eps(Float64) / 4
         err *= ρ
         k += 1
+        k > A.degree_limit && return -1
     end
     return k
 end

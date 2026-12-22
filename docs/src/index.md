@@ -151,6 +151,9 @@ values are zero. Each local row must have exactly one off-diagonal entry.
 Its column identifies a distinct retained variable, and every retained
 variable must have a partner. Each retained row must have at least two
 stored off-diagonal entries. Extra stored zeros count as entries.
+If the reduced pattern has only one off-diagonal per vertex, the block is
+a directed cycle. The ordinary solver already has linear fill, so automatic
+selection skips the extra elimination and recovery passes on these blocks.
 
 When a dense reduction is also eligible, the cost model probes fill on the
 reduced pattern with a diagonally dominant matrix and accounts for recovery
@@ -195,12 +198,20 @@ computes them once per Jacobian, including when a sibling workspace refreshes
 the values. Each workspace keeps its own shifted values and solve buffers.
 
 Let `E = z(S + D) + z²(SD - RB)`. If a column-sum bound `ρ` on the 1-norm
-of `E` is at most `1/8`, the solver applies the geometric inverse polynomial
+of `E` is at most `1/8`, the solver can apply the geometric inverse polynomial
 `I - E + E² - … + (-E)^k` without a numeric factorization. It chooses the
 smallest degree with `ρ^(k+1) ≤ eps(Float64)/4`, at most 17 sparse products
 per right-hand side. This bounds the relative truncation residual of the
 reduced system in exact arithmetic. Rounding and recovery still contribute
 to the error in the original system.
+
+When the reduced fill probe is available, the solver also compares the
+work of the polynomial with one refactorization and `solves_per_shift`
+triangular solves. Each polynomial product visits the reduced entries
+and copies a vector for each right-hand side. Reusing the direct factors
+can cost less even at a small shift, especially for many right-hand sides.
+Above `lhl_max` the solver skips the probe and uses the accuracy bound
+on eligible blocks.
 
 Larger shifts and unsafe coefficient scalings take the direct Schur path.
 Both paths keep the pivot and growth checks, full LU fallback and the
