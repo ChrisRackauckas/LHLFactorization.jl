@@ -204,7 +204,7 @@ function SparseLHLFactorization(F::SparseLHLFactorization{T}; shift::Type{TG} = 
         F.offx, zeros(TG, n), zeros(TG, n), zeros(TG, length(F.swork)),
         Matrix{TG}(undef, 0, 0), Matrix{TG}(undef, 0, 0),
         zeros(TG, length(F.mwork)), Matrix{TG}(undef, 0, 0),
-        F.thread, sworks, F.bigAs, copy(F.shift_chunks), copy(F.reduce_chunks), zero(TG), zero(TG), 0, F.epoch, 0, false, _chain_factors(sym.chain, TG), false, _schur_factors(TG, sym)
+        F.thread, sworks, F.bigAs, copy(F.shift_chunks), copy(F.reduce_chunks), zero(TG), zero(TG), 0, F.epoch, 0, false, _chain_factors(sym.chain, TG), false, _schur_factors(TG, sym, F.schur)
     )
 end
 
@@ -333,6 +333,9 @@ end
         for p in eachindex(map)
             q = map[p]
             base[p] = q == 0 ? zero(T) : nz[q]
+        end
+        if !isnothing(F.schur)
+            _pencil_reduce!(F.schur, base, sym.ludiag[l])
         end
     end
     return nothing

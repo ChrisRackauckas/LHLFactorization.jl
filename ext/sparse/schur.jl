@@ -74,15 +74,22 @@ mutable struct _SchurFactors{T, K}
     qscaled::Vector{T}
     rhs::Vector{T}
     active::Bool
+    pencil::_QuadraticPencil
+    degree::Int
+    scale::Vector{T}
+    iterate::Vector{T}
+    work::Vector{T}
 end
 
-function _schur_factors(::Type{T}, sym) where {T}
+function _schur_factors(::Type{T}, sym, shared = nothing) where {T}
     plan = sym.schur
     isnothing(plan) && return nothing
     n = length(plan.kept)
     values = zeros(T, length(plan.rowval))
     lu = _new_lu(sym, plan.colptr, plan.rowval, values)
-    return _SchurFactors(plan, lu, values, similar(values), zeros(T, n), zeros(T, n), zeros(T, n), false)
+    a() = Vector{Float64}(undef, length(values))
+    pencil = isnothing(shared) ? _QuadraticPencil(a(), a(), Inf, Inf) : shared.pencil
+    return _SchurFactors(plan, lu, values, similar(values), zeros(T, n), zeros(T, n), zeros(T, n), false, pencil, -1, zeros(T, n), zeros(T, n), zeros(T, n))
 end
 
 # Eliminate each local row in its own column. Reject unsafe pivots and
@@ -92,6 +99,11 @@ function _schur_shift!(C, base, sym, σ, τ, reuse)
     L = C.plan
     dg = sym.ludiag[1]
     limit = inv(cbrt(eps(Float64)))
+    # A polynomial shift supplies no pivots for the next factorization.
+    reuse &= C.degree < 0
+    z = iszero(σ) ? zero(τ) : τ / σ
+    degree = iszero(σ) || !isfinite(inv(σ)) ? -1 : _pencil_degree(C.pencil, z)
+    C.degree = degree
     recovery = elimination = 1.0
     @inbounds for j in eachindex(L.kept)
         d = τ * base[dg[L.removed[j]]]
@@ -104,12 +116,20 @@ function _schur_shift!(C, base, sym, σ, τ, reuse)
         isfinite(ip) || return false
         C.pinv[j], C.qscaled[j] = ip, q * ip
         recovery = max(recovery, abs(C.qscaled[j]))
+        if degree >= 0
+            C.scale[j] = (1 + z * base[dg[L.removed[j]]]) / σ
+            isfinite(C.scale[j]) || return false
+        end
         scale = column = 0.0
         for k in L.colptr[j]:(L.colptr[j + 1] - 1)
             r, s = L.rslot[k], L.sslot[k]
             m = iszero(r) ? zero(p) : (τ * base[r]) * ip
             elimination = max(elimination, abs(m))
             C.multipliers[k] = m
+            if degree >= 0
+                C.values[k] = -z * (C.pencil.linear[k] + z * C.pencil.quadratic[k])
+                continue
+            end
             v = iszero(s) ? zero(p) : τ * base[s]
             v += L.rowval[k] == j ? σ : zero(p)
             correction = m * q
@@ -120,11 +140,12 @@ function _schur_shift!(C, base, sym, σ, τ, reuse)
             C.values[k] = t
         end
         # A roundoff-sized column can hide a singular original system.
-        column > 8eps(Float64) * scale || return false
+        degree >= 0 || column > 8eps(Float64) * scale || return false
         # Recovery amplifies errors made in the elimination, including
         # errors from reusing pivots on the reduced matrix.
         recovery * elimination < limit || return false
     end
+    degree >= 0 && return true
     _, healthy = _factor_lu!(C.lu, C.values, reuse, sym.lurepivot)
     return healthy
 end
@@ -141,7 +162,11 @@ function _schur_solve!(x, C)
             b[L.rowval[k]] -= C.multipliers[k] * v
         end
     end
-    PureKLU.solve!(C.lu, b; check = false)
+    if C.degree >= 0
+        _pencil_solve!(C)
+    else
+        PureKLU.solve!(C.lu, b; check = false)
+    end
     @inbounds for j in eachindex(b)
         i = L.removed[j]
         x[i] = C.pinv[j] * x[i] - C.qscaled[j] * b[j]

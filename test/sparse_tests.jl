@@ -554,3 +554,49 @@ end
         @test W * (F \ [b 2b]) ≈ [b 2b]
     end
 end
+
+@testset "quadratic pencil for paired sparse shifts" begin
+    # Unequal D and B distinguish column scaling from row scaling.
+    n = 48
+    rng = MersenneTwister(63)
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, 1)]
+    D = spdiagm(0 => rand(rng, n))
+    B = spdiagm(0 => 1 .+ rand(rng, n))
+    J = [D B; (C - 2E) (C' - E)]
+    perm = randperm(rng, 2n)
+    A = SparseMatrixCSC{Float64, Int32}(J[perm, perm])
+    b = randn(rng, 2n, 3)
+    F = lhl(A; lhl_max = 24)
+    ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
+    G = ext.SparseLHLFactorization(F; shift = ComplexF64)
+    @test F.schur.pencil === G.schur.pencil
+    @test F.schur.work !== G.schur.work
+    for σ in (-100.0, -4.0, -100.0)
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F) && F.schur.active && !lhl_chain_active(F)
+        @test (F.schur.degree >= 0) == (σ == -100.0)
+        W = σ * I + A
+        @test F \ b ≈ W \ b rtol = 1.0e-13
+        @test bwd(W, F \ b[:, 1], b[:, 1]) < 1.0e-14
+    end
+    lhl_shift!(G, 1 + 2im, -0.02im)
+    @test G.schur.degree > 0
+    @test G \ b ≈ ((1 + 2im) * I - 0.02im * A) \ b rtol = 1.0e-13
+    @test F \ b ≈ (A - 100I) \ b rtol = 1.0e-13
+    @test !isassigned(F.lu, 1) && !isassigned(G.lu, 1)
+    # Refresh the shared coefficients via the sibling, keeping the shift.
+    nonzeros(A) .*= 0.5
+    lhl!(G, A)
+    lhl_shift!(F, -100.0, 1.0)
+    @test F.schur.degree > 0
+    @test F \ b ≈ (A - 100I) \ b rtol = 1.0e-13
+
+    # A product R*B can underflow even though the scaled contribution
+    # z²*R*B is order one. This shift must use direct elimination.
+    A = 1.0e-200 * [spzeros(n, n) E; (C - 2E) (0.0C)]
+    F = lhl(A; lhl_max = 24)
+    lhl_shift!(F, 1.0e-200, 1.0)
+    @test F.schur.degree < 0 && issuccess(F)
+    @test (1.0e-200I + A) * (F \ b) ≈ b
+end

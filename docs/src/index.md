@@ -153,7 +153,7 @@ stored off-diagonal entries. Extra stored zeros count as entries.
 
 In paired order the shifted matrix has blocks `[P Q; R S]`, where `P` and
 `Q` are diagonal. The solver merges the column patterns of `R` and `S` once.
-For each shift it forms `S - R * inv(P) * Q` in that pattern, factors it with
+The direct solve forms `S - R * inv(P) * Q` in that pattern, factors it with
 PureKLU, and recovers the local variables after solving for the retained ones.
 An unsafe local pivot, excessive growth across elimination and recovery,
 a reduced column lost to cancellation or a failed reduced factorization
@@ -165,3 +165,30 @@ The existing chain solver takes priority on supported chains.
 [`lhl_chain_active`](@ref) remains false for sparse Schur solves, so a caller
 that skips refinement on a successful chain solve still refines on a mesh.
 Use `kernel = :lu` to force full sparse LU for comparison.
+
+### Small shifts on a paired graph
+
+Write the unshifted Jacobian in paired order as `[D B; R S]`, with diagonal
+`D` and `B`. For a shift `σI + τJ` with nonzero `σ`, set `z = τ/σ` and
+write the retained variables as `v = (I + zD)w/σ`. Eliminating the local
+variables gives the quadratic matrix polynomial
+
+```math
+[I + z(S + D) + z^2(SD - RB)]w = b_2 - τR(σI + τD)^{-1}b_1.
+```
+
+The two coefficient matrices share the reduced column pattern. The solver
+computes them once per Jacobian, including when a sibling workspace refreshes
+the values. Each workspace keeps its own shifted values and solve buffers.
+
+Let `E = z(S + D) + z²(SD - RB)`. If a column-sum bound `ρ` on the 1-norm
+of `E` is at most `1/8`, the solver applies the geometric inverse polynomial
+`I - E + E² - … + (-E)^k` without a numeric factorization. It chooses the
+smallest degree with `ρ^(k+1) ≤ eps(Float64)/4`, at most 17 sparse products
+per right-hand side. This bounds the relative truncation residual of the
+reduced system in exact arithmetic. Rounding and recovery still contribute
+to the error in the original system.
+
+Larger shifts and unsafe coefficient scalings take the direct Schur path.
+Both paths keep the pivot and growth checks, full LU fallback and the
+caller's refinement policy described above.

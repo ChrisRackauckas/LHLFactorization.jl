@@ -50,6 +50,7 @@ using PureKLU: PureKLU
 include("sparse/scc.jl")
 include("sparse/smallblock.jl")
 include("sparse/blocktridiagonal.jl")
+include("sparse/pencil.jl")
 include("sparse/schur.jl")
 include("sparse/symbolic.jl")
 include("sparse/numeric.jl")
