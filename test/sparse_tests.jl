@@ -450,21 +450,21 @@ end
     ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
     for A in (J, SparseMatrixCSC{Float64, Int32}(J[p, p]))
         F = lhl(A; lhl_max = 24)
-        @test F.schur !== nothing && isnothing(F.chain)
-        @test length(F.schur.values) == nnz(H + V)
+        @test only(F.schur) !== nothing && isnothing(F.chain)
+        @test length(F.schur[1].values) == nnz(H + V)
         check(A, F; shifts = ((2.0, -0.1), (3.0, -0.1), (1.0, 0.0)))
         @test !isassigned(F.lu, 1)
         G = ext.SparseLHLFactorization(F; shift = ComplexF64)
-        @test G.schur.plan === F.schur.plan
-        @test G.schur.lu !== F.schur.lu
+        @test G.schur[1].direct.plan === F.schur[1].direct.plan
+        @test G.schur[1].direct !== F.schur[1].direct
         lhl_shift!(G, 1 + 2im, -0.2im)
-        @test G.schur.active && !lhl_chain_active(G)
+        @test G.schur[1].active && !lhl_chain_active(G)
         @test ((1 + 2im) * I - 0.2im * A) * (G \ B) ≈ B
         # The unshifted matrix is invertible but has zero local pivots.
         for (σ, active) in ((2.0, true), (0.0, false), (1.0e-14, false), (3.0, true))
             lhl_shift!(F, σ, 1.0)
             W = σ * I + A
-            @test issuccess(F) && F.schur.active == active
+            @test issuccess(F) && F.schur[1].active == active
             @test !lhl_chain_active(F)
             @test W * (F \ B) ≈ B
             @test W * (F \ b) ≈ b
@@ -477,15 +477,15 @@ end
         A2 = copy(A)
         nonzeros(A2) .*= 0.5
         lhl!(G, A2)
-        @test !G.schur.active
+        @test !G.schur[1].active
         lhl_shift!(F, 2.0, -1.0)
-        @test F.schur.active
+        @test F.schur[1].active
         @test (2I - A2) * (F \ b) ≈ b
         lhl_shift!(G, 2.0im, 1.0)
         @test (2im * I + A2) * (G \ B) ≈ B
         lhl_shift!(F, 0.0, 0.0)
-        @test !issuccess(F) && !F.schur.active
-        @test lhl(A; kernel = :lu).schur === nothing
+        @test !issuccess(F) && !F.schur[1].active
+        @test all(isnothing, lhl(A; kernel = :lu).schur)
     end
     # Make the reduced matrix exactly singular at a nonzero shift while
     # retaining the full grid pattern. The next shift can still recover.
@@ -497,19 +497,19 @@ end
         end
         F = lhl(A; lhl_max = 24)
         lhl_shift!(F, a, 1.0)
-        @test !F.schur.active && !issuccess(F)
+        @test !F.schur[1].active && !issuccess(F)
         lhl_shift!(F, 2a, 1.0)
-        @test F.schur.active && issuccess(F)
+        @test F.schur[1].active && issuccess(F)
         @test (2a * I + A) * (F \ B) ≈ B
     end
     # Symbolic selection must work before the integrator fills in J.
     proto = copy(J)
     fill!(nonzeros(proto), 0.0)
     F = lhl(proto)
-    @test F.schur !== nothing
+    @test only(F.schur) !== nothing
     lhl!(F, J)
     lhl_shift!(F, 2.0, -0.5)
-    @test F.schur.active && (2I - 0.5J) * (F \ B) ≈ B
+    @test F.schur[1].active && (2I - 0.5J) * (F \ B) ≈ B
 
     # Nonuniform local diagonals and shifts that cancel just one pivot.
     J[1, 1] = -1.0
@@ -517,7 +517,7 @@ end
     @test isassigned(F.lu, 1)
     for (σ, active) in ((3.0, true), (nextfloat(1.0), false), (2.0, true))
         lhl_shift!(F, σ, 1.0)
-        @test F.schur.active == active
+        @test F.schur[1].active == active
         @test (σ * I + J) * (F \ B) ≈ B
     end
 
@@ -527,7 +527,7 @@ end
     F = lhl(A)
     lhl_shift!(F, 0.0, 1.0)
     v = fill(2.0, n)
-    @test F.schur.active
+    @test F.schur[1].active
     @test F \ [zeros(n); (2M - H - V) * v] ≈ [-v; v]
 
     # Two local rows sharing the same partner do not form diagonal Q.
@@ -535,7 +535,7 @@ end
     P[1, n + 1] = 0.0
     P[1, n + 2] = 1.0
     dropzeros!(P)
-    @test lhl(P; lhl_max = 24).schur === nothing
+    @test all(isnothing, lhl(P; lhl_max = 24).schur)
 end
 
 @testset "growth across both stages of sparse elimination" begin
@@ -549,7 +549,7 @@ end
     for (σ, active) in ((1.01, true), (1.00001, false), (1.01, true))
         lhl_shift!(F, σ, 1.0)
         W = σ * I + J
-        @test F.schur.active == active
+        @test F.schur[1].active == active
         @test bwd(W, F \ b, b) < 1.0e-10
         @test W * (F \ [b 2b]) ≈ [b 2b]
     end
@@ -570,18 +570,18 @@ end
     F = lhl(A; lhl_max = 24)
     ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
     G = ext.SparseLHLFactorization(F; shift = ComplexF64)
-    @test F.schur.pencil === G.schur.pencil
-    @test F.schur.work !== G.schur.work
+    @test F.schur[1].pencil === G.schur[1].pencil
+    @test F.schur[1].work !== G.schur[1].work
     for σ in (-100.0, -4.0, -100.0)
         lhl_shift!(F, σ, 1.0)
-        @test issuccess(F) && F.schur.active && !lhl_chain_active(F)
-        @test (F.schur.degree >= 0) == (σ == -100.0)
+        @test issuccess(F) && F.schur[1].active && !lhl_chain_active(F)
+        @test (F.schur[1].degree >= 0) == (σ == -100.0)
         W = σ * I + A
         @test F \ b ≈ W \ b rtol = 1.0e-13
         @test bwd(W, F \ b[:, 1], b[:, 1]) < 1.0e-14
     end
     lhl_shift!(G, 1 + 2im, -0.02im)
-    @test G.schur.degree > 0
+    @test G.schur[1].degree > 0
     @test G \ b ≈ ((1 + 2im) * I - 0.02im * A) \ b rtol = 1.0e-13
     @test F \ b ≈ (A - 100I) \ b rtol = 1.0e-13
     @test !isassigned(F.lu, 1) && !isassigned(G.lu, 1)
@@ -589,7 +589,7 @@ end
     nonzeros(A) .*= 0.5
     lhl!(G, A)
     lhl_shift!(F, -100.0, 1.0)
-    @test F.schur.degree > 0
+    @test F.schur[1].degree > 0
     @test F \ b ≈ (A - 100I) \ b rtol = 1.0e-13
 
     # A product R*B can underflow even though the scaled contribution
@@ -597,6 +597,72 @@ end
     A = 1.0e-200 * [spzeros(n, n) E; (C - 2E) (0.0C)]
     F = lhl(A; lhl_max = 24)
     lhl_shift!(F, 1.0e-200, 1.0)
-    @test F.schur.degree < 0 && issuccess(F)
+    @test F.schur[1].degree < 0 && issuccess(F)
     @test (1.0e-200I + A) * (F \ b) ≈ b
+end
+
+@testset "SchurKLU on paired LHL blocks" begin
+    n = 13
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, -1)]
+    J = [spzeros(n, n) E; C (1.2E - 0.001C)]
+    F = lhl(J; lhl_max = 24)
+    @test F.schur[1].direct isa PureKLU.SchurKLU
+    b = sin.(1.0:2n)
+    for σ in (2.0, 0.1)
+        lhl_shift!(F, σ, 1.0)
+        W = σ * I + J
+        @test issuccess(F)
+        @test norm(W * (F \ b) - b) / norm(b) < 1.0e-10
+        @test W * (F \ [b 2b]) ≈ [b 2b]
+    end
+    for scale in (0, 2)
+        J = [spzeros(n, n) 49E; 49E 0.001 * (E + C)]
+        J[n + 1, n + 1] = J[n + 1, 2n] = 0.0
+        F = lhl(J; lu_scale = scale, lhl_max = 24)
+        for σ in (49.0, 50.0, 49.0)
+            lhl_shift!(F, σ, 1.0)
+            if σ == 49.0
+                @test !F.schur[1].active && !issuccess(F)
+            else
+                @test issuccess(F) && (σ * I + J) * (F \ b) ≈ b
+            end
+        end
+    end
+end
+
+@testset "paired graphs still compare sparse fill with dense reduction" begin
+    n = 512
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, -1)]
+    A = sprandn(MersenneTwister(118), n, n, 20 / n)
+    J = [spzeros(n, n) E; (C - 2E) (0.01A - E)]
+    F = lhl(J)
+    @test isempty(F.schur) && F.sym.nbig == 1
+    lhl_shift!(F, 2.0, -0.5)
+    b = sin.(1.0:2n)
+    @test (2I - 0.5J) * (F \ b) ≈ b
+end
+
+@testset "independent Schur solves in a block triangular system" begin
+    n = 24
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, -1)]
+    A = [-E E; C (C - 2E)]
+    B = [E E; C (C - 2E)]
+    J = [A sparse(1.0I, 2n, 2n); spzeros(2n, 2n) B]
+    rng = MersenneTwister(510)
+    p = randperm(rng, 4n)
+    J = J[p, p]
+    b = randn(rng, 4n, 3)
+    F = lhl(J; lhl_max = 24)
+    @test F.sym.nlu == 2 && all(!isnothing, F.schur)
+    @test F.schur[1].direct !== F.schur[2].direct
+    for (σ, active) in ((100.0, 2), (1.0, 1), (4.0, 2))
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F) && count(C -> C.active, F.schur) == active
+        W = σ * I + J
+        @test W * (F \ b) ≈ b
+        @test W * (F \ b[:, 1]) ≈ b[:, 1]
+    end
 end

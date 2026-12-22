@@ -76,7 +76,7 @@ mutable struct SparseLHLFactorization{T, TG, WS, SH, KF} <: LinearAlgebra.Factor
     shifted::Bool
     chain::Union{Nothing, _ChainFactors}
     chain_active::Bool
-    schur::Union{Nothing, _SchurFactors{TG, KF}}
+    schur::Vector{Union{Nothing, _SchurFactors{TG}}}
 end
 _isreduced(F::SparseLHLFactorization) = F.epoch[] > 0
 
@@ -114,7 +114,7 @@ function _lu_blocks(::Type{TG}, sym::SparseLHLSymbolic) where {TG}
         w = zeros(TG, nz)
         luwork[l] = w
         # Allocate the full fallback only if a shift rejects the Schur complement.
-        if isnothing(sym.schur) || sym.luprealloc > 0
+        if isnothing(sym.schur[l]) || sym.luprealloc > 0
             lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
         end
     end
@@ -292,8 +292,8 @@ function slhl_reduce!(F::SparseLHLFactorization{T}, J::SparseMatrixCSC) where {T
     F.epoch[] += 1
     F.shifted = false
     F.chain_active = false
-    if !isnothing(F.schur)
-        F.schur.active = false
+    for C in F.schur
+        isnothing(C) || (C.active = false)
     end
     return F
 end
@@ -334,9 +334,8 @@ end
             q = map[p]
             base[p] = q == 0 ? zero(T) : nz[q]
         end
-        if !isnothing(F.schur)
-            _pencil_reduce!(F.schur, base, sym.ludiag[l])
-        end
+        C = F.schur[l]
+        isnothing(C) || _pencil_reduce!(C, base, sym.ludiag[l])
     end
     return nothing
 end
@@ -477,8 +476,8 @@ function slhl_shift!(F::SparseLHLFactorization{T, TG}, σ, τ) where {T, TG}
     τ = convert(TG, τ)
     if F.luepoch != F.epoch[]
         fill!(F.lufactored, false)     # the LU blocks' values changed: pivot afresh
-        if !isnothing(F.schur)
-            F.schur.active = false
+        for C in F.schur
+            isnothing(C) || (C.active = false)
         end
         F.luepoch = F.epoch[]
     end
@@ -517,16 +516,7 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
         F.chain_active = _chain_shift!(F.chain, base, F)::Bool
         F.chain_active && return 0
     end
-    C = F.schur
-    if !isnothing(C)
-        C.active = _schur_shift!(C, base, sym, σ, τ, C.active)
-        C.active && return 0
-    end
     w = F.luwork[l]
-    if !isassigned(F.lu, l)
-        F.lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
-    end
-    K = F.lu[l]
     dg = sym.ludiag[l]
     @inbounds @simd for p in eachindex(w)
         w[p] = τ * base[p]
@@ -534,6 +524,15 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     @inbounds for j in eachindex(dg)
         w[dg[j]] += σ
     end
+    C = F.schur[l]
+    if !isnothing(C)
+        C.active = _schur_shift!(C, w, base, dg, σ, τ)
+        C.active && return 0
+    end
+    if !isassigned(F.lu, l)
+        F.lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
+    end
+    K = F.lu[l]
     info, healthy = _factor_lu!(K, w, F.lufactored[l], sym.lurepivot)
     # Rejected shifts may need entirely different pivots.
     F.lufactored[l] = isnothing(F.chain) && isnothing(C) && healthy
@@ -597,7 +596,7 @@ end
         g = sym.kidx[k]
         lhl_ldiv!(xv, F.lhsh[g], F.ws[g])
     else
-        PureKLU.solve!(F.lu[sym.kidx[k]], xv; check = false)
+        _lu_solve!(F, sym.kidx[k], xv)
     end
     return nothing
 end
@@ -649,9 +648,6 @@ function _ldiv_same!(x::AbstractVector, F::SparseLHLFactorization{T, TG}) where 
             _chain_solve!(x, F.chain)
             return x
         end
-        if !isnothing(F.schur) && F.schur.active
-            return _schur_solve!(x, F.schur)
-        end
         if sym.kind[1] == KIND_LU && !(x isa StridedVector && stride(x, 1) == 1)
             # PureKLU requires contiguous storage even on fallback shifts.
             _block_solve!(F, 1, copyto!(F.X, x))
@@ -695,7 +691,7 @@ function _ldiv_same!(x::AbstractVector, F::SparseLHLFactorization{T, TG}) where 
             g = kidx[k]
             lhl_ldiv!(view(X, k1:k2), F.lhsh[g], F.ws[g])
         else
-            PureKLU.solve!(F.lu[kidx[k]], view(X, k1:k2); check = false)
+            _lu_solve!(F, kidx[k], view(X, k1:k2))
         end
         # the block's columns update the rows of earlier blocks; offp is monotone, so one
         # comparison tells whether the block has any off-diagonal entry at all

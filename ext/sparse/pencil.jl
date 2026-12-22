@@ -11,7 +11,7 @@ mutable struct _QuadraticPencil
 end
 
 function _pencil_reduce!(C, base, dg)
-    L, A = C.plan, C.pencil
+    L, A = C.direct.plan, C.pencil
     a = b = 0.0
     safe = true
     @inbounds for j in eachindex(L.kept)
@@ -56,9 +56,9 @@ function _pencil_degree(A, z)
 end
 
 # Horner evaluation of I - E + E² ... using the packed entries of -E.
-function _pencil_solve!(C)
-    b, x, work = C.rhs, C.iterate, C.work
-    L = C.plan
+function _pencil_solve!(C, b)
+    x, work = C.iterate, C.work
+    L = C.direct.plan
     y = b
     for _ in 1:C.degree
         copyto!(x, b)

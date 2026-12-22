@@ -567,18 +567,13 @@ function _ldiv_multi_perm!(P::Matrix{TG}, F::SparseLHLFactorization{T, TG}, m::I
     if F.chain_active
         _chain_columns!(P, F.chain, m)
         return P
-    elseif !isnothing(F.schur) && F.schur.active
-        for j in 1:m
-            _schur_solve!(view(P, :, j), F.schur)
-        end
-        return P
     end
     W = F.mwork
     @inbounds for k in sym.nblocks:-1:1
         if sym.kind[k] == KIND_LU
             k1 = sym.R[k]
             k2 = sym.R[k + 1] - 1
-            PureKLU.solve!(F.lu[sym.kidx[k]], view(P, k1:k2, 1:m); check = false)
+            _lu_solve!(F, sym.kidx[k], view(P, k1:k2, 1:m))
             if k > 1 && sym.offp[k2 + 1] > sym.offp[k1]
                 _offscatter_all!(P, n, m, k1, k2, F.τ, sym.offp, sym.offi, F.offx)
             end
