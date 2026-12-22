@@ -151,9 +151,12 @@ values are zero. Each local row must have exactly one off-diagonal entry.
 Its column identifies a distinct retained variable, and every retained
 variable must have a partner. Each retained row must have at least two
 stored off-diagonal entries. Extra stored zeros count as entries.
-If the reduced pattern has only one off-diagonal per vertex, the block is
-a directed cycle. The ordinary solver already has linear fill, so automatic
-selection skips the extra elimination and recovery passes on these blocks.
+Automatic selection leaves directed cycles and similarly sparse graphs
+on the ordinary path. In a strongly connected reduced graph with `n`
+vertices and `n + r` off-diagonal entries, at most `r` vertices have
+multiple successors. When `r² ≤ n`, even a dense matrix on those vertices
+would have at most `n` entries. This estimate uses stored indices, so a
+small number of extra links or explicit zeros does not force elimination.
 
 When a dense reduction is also eligible, the cost model probes fill on the
 reduced pattern with a diagonally dominant matrix and accounts for recovery
@@ -210,8 +213,9 @@ work of the polynomial with one refactorization and `solves_per_shift`
 triangular solves. Each polynomial product visits the reduced entries
 and copies a vector for each right-hand side. Reusing the direct factors
 can cost less even at a small shift, especially for many right-hand sides.
-Above `lhl_max` the solver skips the probe and uses the accuracy bound
-on eligible blocks.
+Above `lhl_max` the solver skips the probe. It avoids repeated polynomial
+products on graphs averaging at most two off-diagonals per retained
+vertex and uses the accuracy bound on denser graphs.
 
 Larger shifts and unsafe coefficient scalings take the direct Schur path.
 Both paths keep the pivot and growth checks, full LU fallback and the

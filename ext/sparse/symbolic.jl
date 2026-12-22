@@ -323,10 +323,15 @@ function slhl_analyze(
             nblocks == 1 && (chain = _chain_plan(cp, rv))
             if isnothing(chain)
                 schur = PureKLU.schur_plan(cp, rv)
-                # With only one off-diagonal per retained vertex, the
-                # irreducible graph is a cycle. Full LU already has linear
-                # fill and avoids a separate elimination and recovery pass.
-                !isnothing(schur) && length(schur.rowval) <= b && (schur = nothing)
+                # In a strongly connected reduced graph with n vertices and
+                # n + r edges, at most r vertices have multiple successors.
+                # Contracting single-successor vertices leaves at most r²
+                # entries even if the remaining graph is dense. Prefer
+                # ordinary LU when that estimate still gives linear fill.
+                if !isnothing(schur)
+                    nret = length(schur.kept)
+                    length(schur.rowval) - 2nret <= isqrt(nret) && (schur = nothing)
+                end
             end
         end
         uselu = false
@@ -497,11 +502,16 @@ end
 function _pencil_limit(plan, e, solves, costs)
     isnothing(plan) && return -1.0
     n, nz = length(plan.kept), length(plan.rowval)
-    isnan(e.lu_flops) && return Inf  # no probe above lhl_max
+    if isnan(e.lu_flops)
+        # Without a fill probe, prefer direct solves on graphs averaging
+        # at most two off-diagonals per vertex, including two-way rings.
+        return nz <= 3n ? 0.0 : Inf
+    end
     refactor = costs.lu_refactor_per_flop * e.lu_flops + costs.lu_refactor_per_col * n
     entry = solves * costs.lu_solve_per_nnz
     direct = refactor + entry * (e.lu_lnz + e.lu_unz + n)
-    product = entry * (nz + n)
+    # Copying the RHS reads and writes a full vector on every product.
+    product = entry * (nz + 2n)
     return iszero(product) ? Inf : direct / product
 end
 

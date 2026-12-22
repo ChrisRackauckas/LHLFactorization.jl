@@ -624,25 +624,33 @@ end
 end
 
 @testset "paired sparse shifts account for the work per RHS" begin
-    # Compare identical shifts on a directed cycle and a mesh, with and
-    # without the reduced LU probe. The cycle has almost no fill.
+    # Exercise the fill probe and the larger-block path without a probe.
     m = 40
     n = m^2
     P, E = sparse(1.0I, m, m), sparse(1.0I, n, n)
     H = spdiagm(1 => ones(m - 1), -1 => ones(m - 1))
     mesh = kron(P, H) + kron(H, P)
     cycle = E[:, circshift(1:n, 1)]
+    chord = copy(cycle)
+    chord[1, 4] = 0.5
+    proto = copy(chord)
+    proto[1, 4] = 0.0
+    @test nnz(proto) == nnz(chord) == n + 1
     b = sin.(1.0:2n)
-    for (C, use_pencil) in ((cycle, false), (mesh, true))
-        J = [-E E; C (C - 2E)]
-        for lhl_max in (24, 4096)
+    for lhl_max in (24, 4096)
+        for C in (cycle, proto, chord)
+            J = [-E E; C (C - 2E)]
+            F = lhl(J; lhl_max)
+            @test isnothing(only(F.schur))
+            lhl_shift!(F, 140.0, 1.0)
+            @test bwd(140I + J, F \ b, b) < 1.0e-14
+        end
+        for (C, use_pencil) in ((cycle + cycle', false), (mesh, true))
+            J = [-E E; C (C - 2E)]
             F = lhl(J; lhl_max)
             lhl_shift!(F, 100.0, 1.0)
-            if use_pencil
-                @test only(F.schur).active && only(F.schur).degree > 0
-            else
-                @test isnothing(only(F.schur))
-            end
+            @test only(F.schur).active
+            @test (only(F.schur).degree > 0) == use_pencil
             @test bwd(100I + J, F \ b, b) < 1.0e-14
         end
     end
@@ -777,7 +785,8 @@ _shift_bytes(F, σ) = @allocated lhl_shift!(F, σ, one(σ))
     n = 24
     E = sparse(1.0I, n, n)
     P = E[:, circshift(1:n, 1)]
-    C = P + 0.125P'
+    H(m) = spdiagm(1 => ones(m - 1), -1 => ones(m - 1))
+    C = kron(sparse(1.0I, 4, 4), H(6)) + kron(H(4), sparse(1.0I, 6, 6))
     J = [-E E; C (C - 2E)]
     # Separate blocks are eligible for Schur elimination instead of the chain solver.
     A = blockdiag(J, J)
