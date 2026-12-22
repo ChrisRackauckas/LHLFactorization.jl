@@ -13,15 +13,22 @@ end
 @inline _node(k, m, d, byfield) = byfield ? reverse(fldmod1(k, m)) : fldmod1(k, 2d)
 
 function _chain_layout(cp, rows, m, d, byfield)
+    links = 0
     for col in 1:(2d * m)
         j, c = _node(col, m, d, byfield)
         for p in cp[col]:(cp[col + 1] - 1)
             i, r = _node(rows[p], m, d, byfield)
             abs(j - i) <= 1 || return false
-            r <= d && (j != i || !(c == r || c == r + d)) && return false
+            if r <= d
+                j == i && (c == r || c == r + d) || return false
+            elseif i != j
+                links += 1
+            end
         end
     end
-    return true
+    # Dense block updates are expensive when few variables cross a cell
+    # boundary. Use diagonal neighbor blocks as the minimum average fill.
+    return links >= 2d * (m - 1)
 end
 
 function _chain_plan(cp, rows)

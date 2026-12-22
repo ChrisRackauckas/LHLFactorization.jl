@@ -492,7 +492,7 @@ function slhl_shift!(F::SparseLHLFactorization{T, TG}, σ, τ) where {T, TG}
 end
 
 # Values τ·J + σ·I on the block, then PureKLU's refactorization with the pivot sequence of
-# the first factorization; a refactorization that meets a zero pivot re-pivots.
+# the first factorization; retry immediately if the reused pivots are unhealthy.
 function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) where {T, TG}
     sym = F.sym
     base = F.luvals[l]
@@ -511,14 +511,14 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     end
     if F.lufactored[l]
         PureKLU.klu!(K, w; check = false, allowsingular = true)
-        if K.common.status == PureKLU.KLU_SINGULAR
-            K.nzval = w
-            PureKLU.klu_factor!(K; check = false, allowsingular = true)
+        # Check the new factors before returning this shift to the caller.
+        # Healthy pivots at the previous shift can now be nearly zero.
+        if K.common.status == PureKLU.KLU_OK && _healthy_pivots(K, sym.lurepivot)
+            return 0
         end
-    else
-        K.nzval = w
-        PureKLU.klu_factor!(K; check = false, allowsingular = true)
     end
+    K.nzval = w
+    PureKLU.klu_factor!(K; check = false, allowsingular = true)
     status = K.common.status
     status >= PureKLU.KLU_OK ||
         error("PureKLU failed on a diagonal block (status code $(Int(status))); the block's pattern is invalid")

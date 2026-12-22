@@ -188,11 +188,13 @@ blocks).  With the heuristic (`nothing`), a block factored as sparse LU whose fi
 denser than the estimate grows its `L`/`U` once, inside the *first* shift — so the "first
 shift allocates nothing" property is exact for genuinely sparse blocks and for `:auto` (which
 sends near-dense blocks to the dense kernel), and holds from the second shift on otherwise;
-`lu_fully_preallocated = true` makes even the first shift allocation-free.  Except for chain fallback, the pivot sequence of an LU block is fixed at the first shift after each reduction
-and reused by the following shifts as long as it came from a healthy factorization: a shift
-that meets a zero pivot, or whose factors have `min|U_ii| / max|U_ii| < lu_repivot` (default
-`eps^(3/4)`, about `10⁻¹²` for `Float64` — a pivot sequence chosen on a numerically singular
-matrix is not trusted for the next one), re-pivots, and so does the shift after it.
+`lu_fully_preallocated = true` makes even the first shift allocation-free.
+
+Except for chain fallback, an LU block can reuse a healthy factorization's pivots on the
+next shift. If refactorization encounters a zero pivot or `min|U_ii| / max|U_ii| ≤ lu_repivot`,
+the current shift retries with fresh pivots. These replacement pivots are also eligible for
+reuse if healthy. The default `lu_repivot` is `eps^(3/4)`, about `10⁻¹²` for `Float64`.
+Set `lu_repivot = 0` to disable the ratio check.
 
 `shift = Complex{real(eltype(J))}` tells the cost model that the shifts will be complex on a
 real reduction (complex `O(b²)` shifts and solves, a complex LU, the same real reduction);
