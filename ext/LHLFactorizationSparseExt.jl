@@ -13,7 +13,8 @@ This extension therefore:
  2. reduces each irreducible diagonal block once with the dense LHL kernels of this package
     (packed small-block storage, or an [`LHLWorkspace`](@ref) above `small_max`), or — where a
     cost model finds it cheaper — factors it with a sparse LU ([PureKLU](https://github.com/SciML/PureKLU.jl))
-    refactored per shift, with a block-tridiagonal solver for chains of paired variables,
+    refactored per shift, with block elimination for chains and sparse Schur elimination
+    for other graphs of paired variables,
  3. keeps the off-diagonal blocks sparse and untransformed, applied in the block
     back-substitution.
 
@@ -49,6 +50,8 @@ using PureKLU: PureKLU
 include("sparse/scc.jl")
 include("sparse/smallblock.jl")
 include("sparse/blocktridiagonal.jl")
+include("sparse/pencil.jl")
+include("sparse/schur.jl")
 include("sparse/symbolic.jl")
 include("sparse/numeric.jl")
 include("sparse/multirhs.jl")
@@ -69,7 +72,8 @@ solves (`eltype(J)` or `Complex{real(eltype(J))}`); `kernel` is `:auto` (per-blo
 model), `:lhl` (dense LHL on every block) or `:lu` (PureKLU on every block); `thread = true`
 threads the shift and reduction over blocks. For a single sparse LU block, `:auto`
 also recognizes chains with one to eight pairs of variables per cell for real `Float64` shifts and
-falls back to PureKLU on unsafe pivots. See the extension's docstring and
+falls back to PureKLU on unsafe pivots. Other paired graphs can eliminate the local
+variables and use PureKLU on the sparse Schur complement. See the extension's docstring and
 `slhl_analyze` for the full keyword set.
 """
 lhl(J::SparseMatrixCSC; kwargs...) = slhl(J; kwargs...)

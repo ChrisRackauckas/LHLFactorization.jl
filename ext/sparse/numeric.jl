@@ -76,6 +76,7 @@ mutable struct SparseLHLFactorization{T, TG, WS, SH, KF} <: LinearAlgebra.Factor
     shifted::Bool
     chain::Union{Nothing, _ChainFactors}
     chain_active::Bool
+    schur::Vector{Union{Nothing, _SchurFactors{TG}}}
 end
 _isreduced(F::SparseLHLFactorization) = F.epoch[] > 0
 
@@ -89,26 +90,33 @@ _wstype(::Type{T}, ::Type{TG}) where {T, TG} = LHLWorkspace{T, real(T), TG}
 _shtype(::Type{TG}) where {TG} = LHLShift{TG, real(TG)}
 _kftype(::Type{TG}) where {TG} = PureKLU.KLUFactorization{TG, Int, real(TG)}
 
+function _new_lu(sym, cp, rows, w::Vector{TG}) where {TG}
+    b = length(cp) - 1
+    S = SparseMatrixCSC{TG, Int}(b, b, cp, rows, w)
+    prealloc = sym.luprealloc < 0 ? nothing : sym.luprealloc > 0
+    return PureKLU.klu(
+        S; scale = sym.luscale, tol = sym.lutol, fully_preallocated = prealloc,
+        check = false, allowsingular = true
+    )
+end
+
 # The shift-dependent half for the LU blocks of a factorization: a PureKLU factorization per
-# block (of the shift's element type), its numeric sized by PureKLU's allocator so that the
-# first real factorization allocates nothing.
+# block. Factor an identity on the block pattern to reserve the numeric workspace.
 function _lu_blocks(::Type{TG}, sym::SparseLHLSymbolic) where {TG}
     KF = _kftype(TG)
     lu = Vector{KF}(undef, sym.nlu)
     luwork = Vector{Vector{TG}}(undef, sym.nlu)
     @inbounds for k in 1:sym.nblocks
         sym.kind[k] == KIND_LU || continue
-        b = sym.R[k + 1] - sym.R[k]
         l = sym.kidx[k]
         nz = length(sym.lurowval[l])
         w = zeros(TG, nz)
         luwork[l] = w
-        S = SparseMatrixCSC{TG, Int}(b, b, sym.lucolptr[l], sym.lurowval[l], w)
-        prealloc = sym.luprealloc < 0 ? nothing : sym.luprealloc > 0
-        K = PureKLU.klu(S; full_factor = false, tol = sym.lutol, fully_preallocated = prealloc)
-        K.common.scale = Cint(sym.luscale)
-        setfield!(K, :numeric, PureKLU._alloc_numeric(TG, getfield(K, :symbolic), K.common, K.colptr))
-        lu[l] = K
+        # Allocate the full fallback only if a shift rejects the Schur complement.
+        if isnothing(sym.schur[l]) || sym.luprealloc > 0
+            w[sym.ludiag[l]] .= one(TG)
+            lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
+        end
     end
     return lu, luwork
 end
@@ -158,7 +166,7 @@ function SparseLHLFactorization(J::SparseMatrixCSC{T}, sym::SparseLHLSymbolic; s
         zeros(T, length(sym.offmap)), zeros(TG, n), zeros(TG, n), zeros(TG, maxsmall + 4),
         Matrix{TG}(undef, 0, 0), Matrix{TG}(undef, 0, 0),
         zeros(TG, 4 * max(maxsmall, sym.maxbig) + 8), Matrix{TG}(undef, 0, 0),
-        thread, sworks, bigAs, schunks, rchunks, zero(TG), zero(TG), 0, Ref(0), 0, false, _chain_factors(sym.chain, TG), false
+        thread, sworks, bigAs, schunks, rchunks, zero(TG), zero(TG), 0, Ref(0), 0, false, _chain_factors(sym.chain, TG), false, _schur_factors(TG, sym)
     )
 end
 
@@ -196,7 +204,7 @@ function SparseLHLFactorization(F::SparseLHLFactorization{T}; shift::Type{TG} = 
         F.offx, zeros(TG, n), zeros(TG, n), zeros(TG, length(F.swork)),
         Matrix{TG}(undef, 0, 0), Matrix{TG}(undef, 0, 0),
         zeros(TG, length(F.mwork)), Matrix{TG}(undef, 0, 0),
-        F.thread, sworks, F.bigAs, copy(F.shift_chunks), copy(F.reduce_chunks), zero(TG), zero(TG), 0, F.epoch, 0, false, _chain_factors(sym.chain, TG), false
+        F.thread, sworks, F.bigAs, copy(F.shift_chunks), copy(F.reduce_chunks), zero(TG), zero(TG), 0, F.epoch, 0, false, _chain_factors(sym.chain, TG), false, _schur_factors(TG, sym, F.schur)
     )
 end
 
@@ -284,6 +292,9 @@ function slhl_reduce!(F::SparseLHLFactorization{T}, J::SparseMatrixCSC) where {T
     F.epoch[] += 1
     F.shifted = false
     F.chain_active = false
+    for C in F.schur
+        isnothing(C) || (C.active = false)
+    end
     return F
 end
 
@@ -323,6 +334,8 @@ end
             q = map[p]
             base[p] = q == 0 ? zero(T) : nz[q]
         end
+        C = F.schur[l]
+        isnothing(C) || _pencil_reduce!(C, base, sym.ludiag[l])
     end
     return nothing
 end
@@ -463,6 +476,9 @@ function slhl_shift!(F::SparseLHLFactorization{T, TG}, σ, τ) where {T, TG}
     τ = convert(TG, τ)
     if F.luepoch != F.epoch[]
         fill!(F.lufactored, false)     # the LU blocks' values changed: pivot afresh
+        for C in F.schur
+            isnothing(C) || (C.active = false)
+        end
         F.luepoch = F.epoch[]
     end
     F.σ = σ
@@ -501,7 +517,6 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
         F.chain_active && return 0
     end
     w = F.luwork[l]
-    K = F.lu[l]
     dg = sym.ludiag[l]
     @inbounds @simd for p in eachindex(w)
         w[p] = τ * base[p]
@@ -509,16 +524,48 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     @inbounds for j in eachindex(dg)
         w[dg[j]] += σ
     end
-    if F.lufactored[l]
+    C = F.schur[l]
+    if !isnothing(C)
+        C.active = _schur_shift!(C, w, base, dg, σ, τ)
+        C.active && return 0
+    end
+    if !isassigned(F.lu, l)
+        F.lu[l] = _new_lu(sym, sym.lucolptr[l], sym.lurowval[l], w)
+        return first(_check_fresh_lu!(F.lu[l], w, sym.lurepivot))
+    end
+    K = F.lu[l]
+    info, healthy = _factor_lu!(K, w, F.lufactored[l], sym.lurepivot)
+    # Rejected shifts may need entirely different pivots.
+    F.lufactored[l] = isnothing(F.chain) && isnothing(C) && healthy
+    return info
+end
+
+function _factor_lu!(K, w, reuse, tol)
+    if reuse
         PureKLU.klu!(K, w; check = false, allowsingular = true)
         # Check the new factors before returning this shift to the caller.
         # Healthy pivots at the previous shift can now be nearly zero.
-        if K.common.status == PureKLU.KLU_OK && _healthy_pivots(K, sym.lurepivot)
-            return 0
+        if K.common.status == PureKLU.KLU_OK && _healthy_pivots(K, tol) && _healthy_growth(K)
+            return 0, true
         end
     end
-    K.nzval = w
-    PureKLU.klu_factor!(K; check = false, allowsingular = true)
+    PureKLU.klu!(K, w; reuse_pivots = false, check = false, allowsingular = true)
+    return _check_fresh_lu!(K, w, tol)
+end
+
+function _check_fresh_lu!(K, w, tol)
+    # Diagonal preference can cause large growth even without pivot reuse.
+    # Repair this factor before solving the first right-hand side.
+    retry = K.common.status == PureKLU.KLU_OK && K.common.tol < 1 && !_healthy_growth(K)
+    if retry
+        oldtol = K.common.tol
+        try
+            K.common.tol = 1.0
+            PureKLU.klu!(K, w; reuse_pivots = false, check = false, allowsingular = true)
+        finally
+            K.common.tol = oldtol
+        end
+    end
     status = K.common.status
     status >= PureKLU.KLU_OK ||
         error("PureKLU failed on a diagonal block (status code $(Int(status))); the block's pattern is invalid")
@@ -527,15 +574,25 @@ function _lu_shift!(F::SparseLHLFactorization{T, TG}, l::Int, σ::TG, τ::TG) wh
     # would happily refactor and report OK), and not one chosen on a numerically singular
     # matrix (tiny pivots, status OK) — min|U_ii| / max|U_ii| below `lurepivot` re-pivots next
     # time as well.
-    # Two rejected chain shifts may need entirely different pivots, even
-    # when the first factorization was healthy.
-    F.lufactored[l] = F.chain === nothing && status == PureKLU.KLU_OK &&
-        _healthy_pivots(K, sym.lurepivot)
     if status == PureKLU.KLU_SINGULAR
         c = Int(K.common.singular_col)
-        return c >= 0 ? c + 1 : 1
+        return (c >= 0 ? c + 1 : 1), false
     end
-    return 0
+    # A rescue pivot order can amplify errors at the next shift even if
+    # the diagonal ratio still looks healthy. Recompute it on that shift.
+    return 0, !retry && status == PureKLU.KLU_OK && _healthy_pivots(K, tol)
+end
+
+# As in SchurKLU, bound the amplification in both triangular solves.
+# Reciprocal growth alone can miss arbitrarily large multipliers in L.
+function _healthy_growth(K::PureKLU.KLUFactorization{Tv}) where {Tv}
+    maxL = one(real(Tv))
+    for block in getfield(K, :numeric).LUbx
+        @inbounds @simd for i in 1:block.Li_used
+            maxL = max(maxL, abs(block.Lx[i]))
+        end
+    end
+    return isfinite(maxL) && PureKLU.rgrowth(K) > maxL * cbrt(eps(real(Tv)))
 end
 
 # min|U_ii| / max|U_ii| of a PureKLU numeric (the diagonal of U is stored separately), an
@@ -569,7 +626,7 @@ end
         g = sym.kidx[k]
         lhl_ldiv!(xv, F.lhsh[g], F.ws[g])
     else
-        PureKLU.solve!(F.lu[sym.kidx[k]], xv; check = false)
+        _lu_solve!(F, sym.kidx[k], xv)
     end
     return nothing
 end
@@ -582,14 +639,9 @@ over the block triangular form, each dense block through `Z⁻¹`, its Hessenber
 `Z`, each LU block through its sparse triangular solves, the off-diagonal blocks as sparse
 multiply–adds.  `LinearAlgebra.ldiv!(F, x)`, `ldiv!(y, F, x)` and `F \\ b` are the same.
 
-`x` may have an element type other than the factorization's shift type `TG`: a
-`Complex{TG}` (or narrower complex) right-hand side on a real factorization, a real or
-complex type that promotes to `TG`, or — with ForwardDiff loaded — a `ForwardDiff.Dual` on
-a real factorization.  The factorization is a linear operator, so such an `x` is solved by
-channels: its `TG`-components are laid out as the columns of a reusable `n × m` scratch,
-each column goes through the ordinary solve, and the components are reassembled
-(PureKLU's real-factor / Dual-RHS path).  Allocation-free after the first call with a given
-`m`; exact in `TG` arithmetic.
+A real factorization can solve a complex right-hand side by splitting it
+into real and imaginary channels. Each channel uses the ordinary solve.
+The scratch space is reused after the first solve with a given channel count.
 """
 function slhl_ldiv!(x::AbstractVector{S}, F::SparseLHLFactorization{T, TG}) where {S, T, TG}
     S === TG && return _ldiv_same!(x, F)
@@ -602,8 +654,6 @@ function _mixed_error(::Type{S}, ::Type{T}) where {S, T}
     msg = "cannot solve in place a right-hand side of element type $S with a $T factorization"
     if S <: Real && T <: Complex
         msg *= ": a real x cannot hold the complex solution; use `F \\ b` or a complex x"
-    elseif S <: Real && !(S <: AbstractFloat)
-        msg *= " (a ForwardDiff.Dual right-hand side needs `using ForwardDiff`)"
     elseif promote_type(S, T) !== T
         msg *= ": $S does not fit the factorization's channels; use `F \\ b`, which promotes"
     end
@@ -664,7 +714,7 @@ function _ldiv_same!(x::AbstractVector, F::SparseLHLFactorization{T, TG}) where 
             g = kidx[k]
             lhl_ldiv!(view(X, k1:k2), F.lhsh[g], F.ws[g])
         else
-            PureKLU.solve!(F.lu[kidx[k]], view(X, k1:k2); check = false)
+            _lu_solve!(F, kidx[k], view(X, k1:k2))
         end
         # the block's columns update the rows of earlier blocks; offp is monotone, so one
         # comparison tells whether the block has any off-diagonal entry at all
@@ -688,7 +738,7 @@ end
 # ---------------------------------------------------------------------------
 # Mixed element types.  `_channels(S, T)` is the number of `T`-columns a right-hand side of
 # element type `S` occupies (0 = not solvable with this factorization); `_split_channels!`
-# and `_merge_channels!` move the components.  The ForwardDiff extension adds `Dual`.
+# and `_merge_channels!` move the components.
 # ---------------------------------------------------------------------------
 _channels(::Type{S}, ::Type{T}) where {S, T} = 0
 _channels(::Type{S}, ::Type{T}) where {S <: Real, T <: Real} = promote_type(S, T) === T ? 1 : 0
@@ -722,8 +772,7 @@ function _merge_channels!(x::AbstractVector{Complex{S}}, B::Matrix{T}, ::Type{Co
     return x
 end
 
-# The channel scratches only ever grow: alternating channel counts (a complex solve, then a
-# Dual one with a different chunk size) allocate nothing after their first use.
+# Channel buffers only grow, so alternating widths reuse their storage.
 @inline function _grow_scratch!(F::SparseLHLFactorization{T, TG}, which::Val, n::Int, m::Int) where {T, TG}
     B = which === Val(:solve) ? F.solve_scratch : which === Val(:refine) ? F.refine_scratch : F.perm_scratch
     if size(B, 1) != n || size(B, 2) < m
@@ -746,7 +795,7 @@ function LinearAlgebra.ldiv!(y::AbstractVector, F::SparseLHLFactorization, x::Ab
 end
 # `F \ b` works on a copy whose element type is that of `b / F`'s entries, as for any
 # `Factorization`: a `Float32` or `Int` `b` on a `Float64` factorization comes back `Float64`,
-# a real `b` on a complex factorization complex, a `Complex{T}` or `Dual` `b` keeps its type
+# a real `b` on a complex factorization complex, a `Complex{T}` `b` keeps its type
 # (and solves through channels).
 function _solve_copy(F::SparseLHLFactorization{T, TG}, B::AbstractVecOrMat{S}) where {T, TG, S}
     R = typeof(oneunit(S) / oneunit(TG))

@@ -119,9 +119,10 @@ checks for a chain of cells with `q` local variables followed by `q` coupled
 variables, for `q` from 1 through 8. The entries may be ordered by cell or by
 field. Each local equation can involve only its own variable and its partner in
 the same cell. The remaining equations may couple to every variable in that cell
-and either immediate neighbor. The solver keeps sparse LU when adjacent cells share
-fewer than `2q` stored entries per interface on average, counting both directions.
-This avoids forming dense blocks when only a few species diffuse.
+and either immediate neighbor. A chain with fewer than `2q` stored entries per
+interface on average, counting both directions, skips block-tridiagonal
+elimination. It can still qualify for sparse Schur elimination. The `probe`
+keyword applies only to the ordinary full-block LU cost probe.
 
 For example, the three positions in a mechanical chain pair with three velocities.
 In a one-dimensional reaction–diffusion model, each locally bound species can
@@ -135,3 +136,93 @@ can use block elimination again. Query [`lhl_chain_active`](@ref) after each
 shift to distinguish the two paths. Use `kernel = :lu` to force PureKLU throughout.
 As with other sparse inputs, use `lhl!(F, J)` to refresh values on the same pattern
 and call `lhl(J)` again if the stored pattern changes.
+
+## Sparse Schur elimination on a mesh
+
+The same local pairing works on a two-dimensional spring mesh. Each position
+equation depends only on its own position and velocity. The velocity equations
+can couple to any other nodes. A simultaneous permutation of equations and
+variables preserves the pairing, so the input can use either field ordering,
+node ordering or an arbitrary permutation.
+
+For each irreducible sparse `Float64` block eligible for LU, `kernel = :auto`
+looks for these pairs using stored indices, even when the initial Jacobian
+values are zero. Each local row must have exactly one off-diagonal entry.
+Its column identifies a distinct retained variable, and every retained
+variable must have a partner. Each retained row must have at least two
+stored off-diagonal entries. Extra stored zeros count as entries.
+Automatic selection leaves directed cycles and similarly sparse graphs
+on the ordinary path. In a strongly connected reduced graph with `n`
+vertices and `n + r` off-diagonal entries, at most `r` vertices have
+multiple successors. When `r² ≤ n`, even a dense matrix on those vertices
+would have at most `n` entries. This estimate uses stored indices, so a
+small number of extra links or explicit zeros does not force elimination.
+
+When a dense reduction is also eligible, the cost model probes fill on the
+reduced pattern with a diagonally dominant matrix and accounts for recovery
+on each solve. This lets a sparse mesh and a graph with expensive fill
+choose different kernels, even in the same block triangular system.
+
+In paired order the shifted matrix has blocks `[P Q; R S]`, where `P` and
+`Q` are diagonal. The solver uses
+[`PureKLU.SchurKLU`](https://github.com/SciML/PureKLU.jl) to merge the column
+patterns of `R` and `S` once per block. The direct solve factors
+`S - R * inv(P) * Q` on this pattern and recovers the local variables.
+The same elimination and recovery apply when LHL solves the retained
+system with a quadratic pencil.
+An unsafe local pivot, excessive growth across elimination and recovery,
+a reduced row or column lost to cancellation or a failed reduced factorization
+selects a fresh LU of that entire block for the shift. When full LU reuses a
+pivot order it checks both the lower multipliers and reciprocal pivot growth
+before accepting the refactorization. If the fresh pivots
+cause excessive growth, the solver retries with strict partial pivoting
+for this shift only. Other blocks keep their own factors. The next shift can retry
+elimination. The first fallback allocates the full LU on demand unless
+`lu_fully_preallocated = true`.
+
+The existing chain solver takes priority on supported chains.
+[`lhl_chain_active`](@ref) remains false for sparse Schur solves, so a caller
+that skips refinement on a successful chain solve still refines on a mesh.
+Use `kernel = :lu` to force full sparse LU for comparison.
+
+### Small shifts on a paired graph
+
+Write the unshifted Jacobian in paired order as `[D B; R S]`, with diagonal
+`D` and `B`. For a shift `σI + τJ` with nonzero `σ`, set `z = τ/σ` and
+write the retained variables as `v = (I + zD)w/σ`. Eliminating the local
+variables gives the quadratic matrix polynomial
+
+```math
+[I + z(S + D) + z^2(SD - RB)]w = b_2 - τR(σI + τD)^{-1}b_1.
+```
+
+The two coefficient matrices share the reduced column pattern. The solver
+computes them once per Jacobian, including when a sibling workspace refreshes
+the values. Each workspace keeps its own shifted values and solve buffers.
+
+Let `E = z(S + D) + z²(SD - RB)`. If a column-sum bound `ρ` on the 1-norm
+of `E` is at most `1/8`, the solver can apply the geometric inverse polynomial
+`I - E + E² - … + (-E)^k` without a numeric factorization. It chooses the
+smallest degree with `ρ^(k+1) ≤ eps(Float64)/4`, at most 17 sparse products
+per right-hand side. This bounds the relative truncation residual of the
+reduced system in exact arithmetic. Rounding and recovery still contribute
+to the error in the original system.
+
+The solver compares the work of the polynomial with one refactorization
+and `solves_per_shift` triangular solves. Each polynomial product visits
+the reduced entries and copies a vector for each right-hand side. Reusing
+the direct factors can cost less even at a small shift, especially when
+there is little fill or there are many right-hand sides.
+
+The comparison uses the factor counts and multiply-adds from the reduced
+fill probe. Above `lhl_max`, the solver skips that probe. It estimates work
+from the fill reported by the reduced matrix ordering, using the mean
+factor column and row lengths. Without a fill estimate it prefers the direct
+solve. In both cases the fixed per-column cost in the estimate is capped
+at the numeric refactorization cost, so it cannot dominate when the
+factors are very sparse. Crossing the ordinary LU threshold for an extra
+stored link therefore does not by itself select the polynomial.
+
+Larger shifts and unsafe coefficient scalings take the direct Schur path.
+Both paths keep the pivot and growth checks, full LU fallback and the
+caller's refinement policy described above.

@@ -140,6 +140,9 @@ struct SparseLHLSymbolic
     lurepivot::Float64             # an LU block's pivot sequence is reused only while min|U|/max|U| exceeds this
     est::Vector{BlockEstimate}
     chain::Union{Nothing, _ChainPlan}
+    schur::Vector{Union{Nothing, PureKLU.SchurPlan}}
+    solves_per_shift::Float64
+    costs::CostModel
 end
 
 """
@@ -158,17 +161,25 @@ block triangular form (strongly connected components of `J`'s digraph, the BTF o
     `LHLFactorization.LHLWorkspace`.
   - `kernel = :lu`: every block of size ≥ 2 is factored by a sparse LU (PureKLU) at every
     shift — the KLU strategy, inside the same framework.
-  - `kernel = :auto`: blocks smaller than `lu_min` take the dense LHL kernel; a larger block
-    is probed with one PureKLU factorization of `probe[1]·I + probe[2]·J` restricted to it,
+  - `kernel = :auto`: blocks smaller than `lu_min` take the dense LHL kernel. The ordinary
+    full-block LU cost probe factors `probe[1]·I + probe[2]·J` restricted to the block,
     and the kernel with the smaller modelled cost per step wins, a step being one shift,
     `solves_per_shift` solves, and `1/shifts_per_reduce` of the one-time setup (the `O(b³)`
     Hessenberg reduction, or the LU's first factorization) — see [`CostModel`](@ref),
     [`lhl_step_ns`](@ref), [`lu_step_ns`](@ref).  A block larger than `lhl_max` is never
     given the dense kernel by `:auto` (its `O(b³)` reduction and `O(b²)` storage are what
     that would cost); `kernel = :lhl` forces it regardless.
-    For a single LU block with a chain of paired variables, real `Float64` shifts
-    first try block elimination. Each rejected shift uses fresh LU pivots.
-    `kernel = :lu` bypasses this specialization.
+    For each irreducible `Float64` block eligible for LU, detect pairs
+    before probing values. Each local equation must have one off-diagonal
+    entry pointing to its own distinct retained variable. Each retained
+    row must have at least two stored off-diagonal entries. A single supported
+    chain has priority over Schur elimination when LU wins. Other paired
+    blocks estimate fill on a diagonally dominant matrix with the reduced
+    pattern, independent of `probe`, and compare the reduced factorization
+    and recovery with dense LHL when eligible. Each block
+    uses its own `PureKLU.SchurKLU` workspace and retries rejected shifts
+    with fresh pivots for the entire block.
+    `kernel = :lu` bypasses both specializations.
 
 `solves_per_shift` is how many right-hand sides a shift serves before the next shift, and
 `shifts_per_reduce` how many shifts a reduction serves before `J` changes: an implicit ODE
@@ -190,10 +201,15 @@ shift allocates nothing" property is exact for genuinely sparse blocks and for `
 sends near-dense blocks to the dense kernel), and holds from the second shift on otherwise;
 `lu_fully_preallocated = true` makes even the first shift allocation-free.
 
-Except for chain fallback, an LU block can reuse a healthy factorization's pivots on the
-next shift. If refactorization encounters a zero pivot or `min|U_ii| / max|U_ii| ≤ lu_repivot`,
-the current shift retries with fresh pivots. These replacement pivots are also eligible for
-reuse if healthy. The default `lu_repivot` is `eps^(3/4)`, about `10⁻¹²` for `Float64`.
+The first fallback from sparse Schur elimination allocates the full block LU unless
+`lu_fully_preallocated = true`.
+
+Except for full-system fallback, an LU block can reuse a healthy factorization's pivots on the
+next shift. If refactorization encounters a zero pivot, `min|U_ii| / max|U_ii| ≤ lu_repivot`,
+or excessive growth in either triangular factor, the current shift retries with fresh
+pivots. Excessive growth on a fresh factorization
+triggers a retry with strict partial pivoting. Pivots from this retry are used only
+for the current shift. The default `lu_repivot` is `eps^(3/4)`, about `10⁻¹²` for `Float64`.
 Set `lu_repivot = 0` to disable the ratio check.
 
 `shift = Complex{real(eltype(J))}` tells the cost model that the shifts will be complex on a
@@ -282,6 +298,9 @@ function slhl_analyze(
     nscalar = nsmall = nbig = nlu = 0
     sdiag = Int[]
     nzval = J.nzval
+    chain = nothing
+    plans = Union{Nothing, PureKLU.SchurPlan}[]
+    lucolptr, lurowval, lumap, ludiag = Vector{Int}[], Vector{Int}[], Vector{Int}[], Vector{Int}[]
     @inbounds for k in 1:nblocks
         b = R[k + 1] - R[k]
         if b == 1
@@ -297,10 +316,37 @@ function slhl_analyze(
             continue
         end
         lhl_cost = lhl_step_ns(costs, b; solves_per_shift, shifts_per_reduce, factors = lhl_mul)
+        schur = block = nothing
+        if kernel === :auto && T === Float64 && iseven(b) && (b >= lu_min || b > lhl_max)
+            block = _block_csc(b, erow, ecol, enz, eptr[k], eptr[k + 1] - 1)
+            cp, rv, _ = block
+            nblocks == 1 && (chain = _chain_plan(cp, rv))
+            if isnothing(chain)
+                schur = PureKLU.schur_plan(cp, rv)
+                # In a strongly connected reduced graph with n vertices and
+                # n + r edges, at most r vertices have multiple successors.
+                # Contracting single-successor vertices leaves at most r²
+                # entries even if the remaining graph is dense. Prefer
+                # ordinary LU when that estimate still gives linear fill.
+                if !isnothing(schur)
+                    nret = length(schur.kept)
+                    length(schur.rowval) - 2nret <= isqrt(nret) && (schur = nothing)
+                end
+            end
+        end
         uselu = false
         e = BlockEstimate(b, lhl_cost, NaN, NaN, NaN, NaN)
         if kernel == :lu || (kernel == :auto && b > lhl_max)
             uselu = true
+        elseif !isnothing(schur)
+            lnz, unz, flops = _probe_schur(schur, lu_scale, Float64(lu_tol))
+            # Account for the elimination and recovery pass over the union.
+            lu_cost = lu_step_ns(
+                costs, length(schur.kept), flops, lnz + unz + length(schur.rowval);
+                solves_per_shift, shifts_per_reduce, factors = lu_mul
+            )
+            e = BlockEstimate(b, lhl_cost, lu_cost, lnz, unz, flops)
+            uselu = lu_cost < lhl_cost
         elseif kernel == :auto && b >= lu_min
             if b >= 128 && _narrow_band(b, erow, ecol, eptr[k], eptr[k + 1] - 1)
                 # a narrow, nearly full band: its LU costs O(b·bw²) per shift while the
@@ -308,7 +354,10 @@ function slhl_analyze(
                 # b ≈ 100 on, so the probe factorization is skipped (PureKLU's band guards)
                 uselu = true
             else
-                lnz, unz, flops = _probe_block(T, b, erow, ecol, enz, eptr[k], eptr[k + 1] - 1, nzval, probe, Int(lu_scale), Float64(lu_tol))
+                if isnothing(block)
+                    block = _block_csc(b, erow, ecol, enz, eptr[k], eptr[k + 1] - 1)
+                end
+                lnz, unz, flops = _probe_block(T, b, block, nzval, probe, Int(lu_scale), Float64(lu_tol))
                 if !isnan(flops)
                     lu_cost = lu_step_ns(costs, b, flops, lnz + unz; solves_per_shift, shifts_per_reduce, factors = lu_mul)
                     e = BlockEstimate(b, lhl_cost, lu_cost, lnz, unz, flops)
@@ -317,10 +366,21 @@ function slhl_analyze(
             end
         end
         est[k] = e
+        uselu || (chain = nothing)
         if uselu
             kind[k] = KIND_LU
             nlu += 1
             kidx[k] = nlu
+            cp, rv, mp = isnothing(block) ? _block_csc(b, erow, ecol, enz, eptr[k], eptr[k + 1] - 1) : block
+            dg = Vector{Int}(undef, b)
+            for j in 1:b, p in cp[j]:(cp[j + 1] - 1)
+                rv[p] == j && (dg[j] = p)
+            end
+            push!(lucolptr, cp)
+            push!(lurowval, rv)
+            push!(lumap, mp)
+            push!(ludiag, dg)
+            push!(plans, schur)
         elseif b <= small_max
             kind[k] = KIND_SMALL
             nsmall += 1
@@ -343,10 +403,6 @@ function slhl_analyze(
     goff = Vector{Int}(undef, nsmall)
     ioff = Vector{Int}(undef, nsmall)
     soff = Vector{Int}(undef, nsmall)
-    lucolptr = Vector{Vector{Int}}(undef, nlu)
-    lurowval = Vector{Vector{Int}}(undef, nlu)
-    lumap = Vector{Vector{Int}}(undef, nlu)
-    ludiag = Vector{Vector{Int}}(undef, nlu)
     vlen = glen = ilen = slen = 0
     maxbig = 0
     d = 0
@@ -374,25 +430,14 @@ function slhl_analyze(
             else
                 maxbig = max(maxbig, b)
             end
-        elseif kd == KIND_LU
-            l = kidx[k]
-            cp, rv, mp = _block_csc(b, erow, ecol, enz, eptr[k], eptr[k + 1] - 1)
-            dg = Vector{Int}(undef, b)
-            for j in 1:b, p in cp[j]:(cp[j + 1] - 1)
-                rv[p] == j && (dg[j] = p)
-            end
-            lucolptr[l], lurowval[l], lumap[l], ludiag[l] = cp, rv, mp, dg
         end
     end
     bmapptr[ndense + 1] = length(bmap) + 1
 
-    chain = if kernel === :auto && T === Float64 && nblocks == nlu == 1
-        _chain_plan(lucolptr[1], lurowval[1])
-    end
     return SparseLHLSymbolic(
         n, nblocks, perm, iperm, R, kind, kidx, didx, nscalar, nsmall, nbig, nlu, sdiag,
         bmapptr, bmap, bpos, voff, goff, ioff, soff, vlen, glen, ilen, slen, maxbig, offp, offi, offmap,
-        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain
+        lucolptr, lurowval, lumap, ludiag, Int(lu_scale), Float64(lu_tol), luprealloc, lurepivot, est, chain, plans, Float64(solves_per_shift), costs
     )
 end
 
@@ -429,8 +474,8 @@ end
 # One PureKLU factorization of probe[1]·I + probe[2]·J on the block: nnz(L), nnz(U) and the
 # multiply–adds of a left-looking refactorization (Σᵢ |L(:,i)|·|U(i,:)| + nnz(L) + nnz(U)).
 # NaN if the probe is numerically singular.
-function _probe_block(::Type{T}, b::Int, erow, ecol, enz, e1::Int, e2::Int, nzval, probe, luscale::Int, lutol::Float64) where {T}
-    colptr, rowval, map = _block_csc(b, erow, ecol, enz, e1, e2)
+function _probe_block(::Type{T}, b::Int, block, nzval, probe, luscale::Int, lutol::Float64) where {T}
+    colptr, rowval, map = block
     σ0 = convert(T, probe[1])
     τ0 = convert(T, probe[2])
     vals = Vector{T}(undef, length(rowval))
@@ -448,6 +493,46 @@ function _probe_block(::Type{T}, b::Int, erow, ecol, enz, e1::Int, e2::Int, nzva
     PureKLU.klu_factor!(K; check = false, allowsingular = true)
     K.common.status == PureKLU.KLU_OK || return (NaN, NaN, NaN)
     return _klu_stats(K)
+end
+
+# Compare only the work that differs after eliminating the local variables.
+# The direct path refactors once, then traverses both triangular factors per
+# RHS. Each polynomial product visits the reduced entries and copies the RHS.
+function _pencil_limit(direct, e, solves, costs)
+    plan = direct.plan
+    n, nz = length(plan.kept), length(plan.rowval)
+    lnz, unz, flops = e.lu_lnz, e.lu_unz, e.lu_flops
+    if isnan(flops)
+        # Above lhl_max there is no numeric probe. Reuse the off-diagonal
+        # fill estimate from the ordering of the reduced matrix. Approximate
+        # Σ |L(:,i)| |U(i,:)| by the product of the mean lengths times n.
+        # This hint is optional. Stay direct if PureKLU lacks the estimate.
+        hasproperty(direct, :lu) && hasproperty(direct.lu, :symbolic) || return 0.0
+        sym = direct.lu.symbolic
+        hasproperty(sym, :lnz) && sym.lnz >= 0 || return 0.0
+        lnz = unz = sym.lnz
+        flops = lnz + unz + lnz * unz / n
+    end
+    # The per-column setup term was fitted on larger fronts. Do not let
+    # fixed overhead outweigh all numeric work on very low-fill patterns.
+    numeric = costs.lu_refactor_per_flop * flops
+    refactor = numeric + min(numeric, costs.lu_refactor_per_col * n)
+    entry = solves * costs.lu_solve_per_nnz
+    work = refactor + entry * (lnz + unz + n)
+    product = entry * (nz + 2n)
+    return iszero(product) ? Inf : round(work / product)
+end
+
+# Probe fill with a strictly diagonally dominant matrix even when the
+# Jacobian prototype contains only structural zeros.
+function _probe_schur(plan, scale, tol)
+    n = length(plan.kept)
+    v = fill(-inv(Float64(n)), length(plan.rowval))
+    for j in 1:n, k in plan.colptr[j]:(plan.colptr[j + 1] - 1)
+        plan.rowval[k] == j && (v[k] = 2.0)
+    end
+    S = SparseMatrixCSC(n, n, plan.colptr, plan.rowval, v)
+    return _klu_stats(PureKLU.klu(S; scale, tol))
 end
 
 function _klu_stats(K::PureKLU.KLUFactorization)

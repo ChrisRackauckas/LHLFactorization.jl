@@ -213,7 +213,72 @@ end
     @test isnothing(lhl(chain_matrix(m, 9); lhl_max = 24).chain)
 end
 
-@testset "sparse paired chains stay on LU" begin
+@testset "small chains retain the dense cost comparison" begin
+    J = chain_matrix(2, 8)
+    F = lhl(J; shift = ComplexF64)
+    @test F.sym.nlu == 0 && isnothing(F.sym.chain)
+    σ = 2.0 + 0.001im
+    lhl_shift!(F, σ, 1.0)
+    b = complex.(sin.(1.0:32))
+    @test (σ * I + J) * (F \ b) ≈ b
+    @test lhl(J; kernel = :lu).sym.nlu == 1
+end
+
+@testset "cyclic chain fallback checks the first solution" begin
+    n = 16
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, 1)]
+    J = [-E E; C (C - 2E)]
+    W = 1.04I + J
+    b = sin.(1.0:2n)
+    for opts in ((;), (; lhl_max = 24), (; kernel = :lu))
+        F = lhl(J; opts...)
+        lhl_shift!(F, 1.04, 1.0)
+        @test issuccess(F)
+        @test norm(W * (F \ b) - b) / norm(b) < 1.0e-10
+        @test W * (F \ [b 2b]) ≈ [b 2b]
+    end
+end
+
+@testset "check each shift after a strict pivot retry" for (n, entry, shifts) in (
+            (24, 0.1, (1.55, 3.8)), (22, 0.5, (1.48, 2.5, 1.368)),
+            (24, 0.1, (1.55, 2.5, 1.45)),
+        ), preallocate in (nothing, true)
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, 1)]
+    J = [-E E; C (C - 2E)]
+    J[1, 2] = entry
+    F = lhl(J; lu_fully_preallocated = preallocate)
+    b = sin.(1.0:2n)
+    B = [b 2b]
+    for σ in shifts
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F)
+        W = σ * I + J
+        x = F \ b
+        @test bwd(W, x, b) < 1.0e-10
+        @test norm(W * x - b) / norm(b) < 1.0e-10
+        @test norm(W * (F \ B) - B) / norm(B) < 1.0e-10
+    end
+end
+
+@testset "large lower multipliers despite moderate reciprocal growth" begin
+    n = 12
+    H = diagm(1 => ones(n - 1))
+    H[1, 1] = H[2, 2] = 2.0^(-30)
+    H[3:n, 1] = 64.0 .^ ((3:n) .- n)
+    J = sparse(ones(n, n))
+    nonzeros(J) .= vec(H)
+    F = lhl(J; kernel = :lu)
+    b = sin.(1.0:n)
+    for σ in (10.0, 0.0)
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F)
+        @test norm((σ * I + J) * (F \ b) - b) / norm(b) < 1.0e-10
+    end
+end
+
+@testset "weakly linked paired chains skip block tridiagonal elimination" begin
     # Eight bound and mobile species per cell. Only one species diffuses.
     m = 17
     J = spzeros(16m, 16m)
@@ -230,6 +295,9 @@ end
         F = lhl(A; lhl_max = cutoff)
         @test isnothing(F.chain)
         @test F.sym.nlu == 1
+        @test !isnothing(only(F.schur))
+        lhl_shift!(F, 0.81, -0.1)
+        @test only(F.schur).active
         check(A, F; shifts = ((0.81, -0.1), (0.82, -0.1)))
     end
     # A shift can nearly cancel a local pivot even on a well-conditioned
@@ -430,4 +498,377 @@ end
         @test bwd(A, F \ b, b) < 1.0e-10
         @test A * (F \ [b 2b]) ≈ [b 2b]
     end
+end
+
+@testset "sparse elimination of paired variables" begin
+    # Positions and velocities on a grid. The two lower blocks have
+    # different patterns, and the position diagonal is implicit.
+    m = 12
+    n = m^2
+    D = spdiagm(-1 => ones(m - 1), 0 => fill(-2.0, m), 1 => ones(m - 1))
+    E = sparse(1.0I, m, m)
+    H, V = kron(E, D), kron(D, E)
+    Z = spzeros(n, n)
+    Q = spdiagm(0 => collect(range(0.5, 1.0; length = n)))
+    J = [Z Q; (H - I) (V - I)]
+    rng = MersenneTwister(118)
+    p = randperm(rng, 2n)
+    B = randn(rng, 2n, 3)
+    b = complex.(B[:, 1], B[:, 2])
+    ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
+    for A in (J, SparseMatrixCSC{Float64, Int32}(J[p, p]))
+        F = lhl(A; lhl_max = 24)
+        @test only(F.schur) !== nothing && isnothing(F.chain)
+        @test length(F.schur[1].values) == nnz(H + V)
+        check(A, F; shifts = ((2.0, -0.1), (3.0, -0.1), (1.0, 0.0)))
+        @test !isassigned(F.lu, 1)
+        G = ext.SparseLHLFactorization(F; shift = ComplexF64)
+        @test G.schur[1].direct.plan === F.schur[1].direct.plan
+        @test G.schur[1].direct !== F.schur[1].direct
+        lhl_shift!(G, 1 + 2im, -0.2im)
+        @test G.schur[1].active && !lhl_chain_active(G)
+        @test ((1 + 2im) * I - 0.2im * A) * (G \ B) ≈ B
+        # The unshifted matrix is invertible but has zero local pivots.
+        for (σ, active) in ((2.0, true), (0.0, false), (1.0e-14, false), (3.0, true))
+            lhl_shift!(F, σ, 1.0)
+            W = σ * I + A
+            @test issuccess(F) && F.schur[1].active == active
+            @test !lhl_chain_active(F)
+            @test W * (F \ B) ≈ B
+            @test W * (F \ b) ≈ b
+            dest = view(zeros(4n), 1:2:4n)
+            ldiv!(dest, F, B[:, 1])
+            @test W * dest ≈ B[:, 1]
+        end
+        @test isassigned(F.lu, 1)
+        # Reuse the symbolic plan across a shared numeric refresh.
+        A2 = copy(A)
+        nonzeros(A2) .*= 0.5
+        lhl!(G, A2)
+        @test !G.schur[1].active
+        lhl_shift!(F, 2.0, -1.0)
+        @test F.schur[1].active
+        @test (2I - A2) * (F \ b) ≈ b
+        lhl_shift!(G, 2.0im, 1.0)
+        @test (2im * I + A2) * (G \ B) ≈ B
+        lhl_shift!(F, 0.0, 0.0)
+        @test !issuccess(F) && !F.schur[1].active
+        @test all(isnothing, lhl(A; kernel = :lu).schur)
+    end
+    # Make the reduced matrix exactly singular at a nonzero shift while
+    # retaining the full grid pattern. The next shift can still recover.
+    A = copy(J)
+    nonzeros(A) .= 0
+    for a in (1.0, 49.0)
+        for i in 1:n
+            A[i, n + i] = A[n + i, i] = a
+        end
+        F = lhl(A; lhl_max = 24)
+        lhl_shift!(F, a, 1.0)
+        @test !F.schur[1].active && !issuccess(F)
+        lhl_shift!(F, 2a, 1.0)
+        @test F.schur[1].active && issuccess(F)
+        @test (2a * I + A) * (F \ B) ≈ B
+    end
+    # Symbolic selection must work before the integrator fills in J.
+    proto = copy(J)
+    fill!(nonzeros(proto), 0.0)
+    F = lhl(proto)
+    @test only(F.schur) !== nothing
+    lhl!(F, J)
+    lhl_shift!(F, 2.0, -0.5)
+    @test F.schur[1].active && (2I - 0.5J) * (F \ B) ≈ B
+
+    # Nonuniform local diagonals and shifts that cancel just one pivot.
+    J[1, 1] = -1.0
+    F = lhl(J; lu_fully_preallocated = true)
+    @test isassigned(F.lu, 1)
+    for (σ, active) in ((3.0, true), (nextfloat(1.0), false), (2.0, true))
+        lhl_shift!(F, σ, 1.0)
+        @test F.schur[1].active == active
+        @test (σ * I + J) * (F \ B) ≈ B
+    end
+
+    # q*v would overflow before division by the equally large pivot.
+    M = sparse(1.0I, n, n)
+    A = [1.0e308M 1.0e308M; -M (M - H - V)]
+    F = lhl(A)
+    lhl_shift!(F, 0.0, 1.0)
+    v = fill(2.0, n)
+    @test F.schur[1].active
+    @test F \ [zeros(n); (2M - H - V) * v] ≈ [-v; v]
+
+    # Two local rows sharing the same partner do not form diagonal Q.
+    P = copy(J)
+    P[1, n + 1] = 0.0
+    P[1, n + 2] = 1.0
+    dropzeros!(P)
+    @test all(isnothing, lhl(P; lhl_max = 24).schur)
+end
+
+@testset "growth across both stages of sparse elimination" begin
+    n = 24
+    E = sparse(1.0I, n, n)
+    R = E[:, [isodd(i) ? i + 1 : i - 1 for i in 1:n]]
+    C = E[:, circshift(1:n, 1)]
+    J = [-E E; R 0.01C]
+    b = sin.(1.0:2n)
+    F = lhl(J)
+    for (σ, active) in ((1.01, true), (1.00001, false), (1.01, true))
+        lhl_shift!(F, σ, 1.0)
+        W = σ * I + J
+        @test F.schur[1].active == active
+        @test bwd(W, F \ b, b) < 1.0e-10
+        @test W * (F \ [b 2b]) ≈ [b 2b]
+    end
+end
+
+@testset "paired sparse shifts account for the work per RHS" begin
+    # Exercise the fill probe and the larger-block path without a probe.
+    m = 40
+    n = m^2
+    P, E = sparse(1.0I, m, m), sparse(1.0I, n, n)
+    H = spdiagm(1 => ones(m - 1), -1 => ones(m - 1))
+    mesh = kron(P, H) + kron(H, P)
+    cycle = E[:, circshift(1:n, 1)]
+    chord = copy(cycle)
+    chord[1, 4] = 0.5
+    proto = copy(chord)
+    proto[1, 4] = 0.0
+    @test nnz(proto) == nnz(chord) == n + 1
+    b = sin.(1.0:2n)
+    for lhl_max in (24, 4096)
+        for C in (cycle, proto, chord)
+            J = [-E E; C (C - 2E)]
+            F = lhl(J; lhl_max)
+            @test isnothing(only(F.schur))
+            lhl_shift!(F, 140.0, 1.0)
+            @test bwd(140I + J, F \ b, b) < 1.0e-14
+        end
+        for (C, use_pencil) in ((cycle + cycle', false), (mesh, true))
+            J = [-E E; C (C - 2E)]
+            F = lhl(J; lhl_max)
+            lhl_shift!(F, 100.0, 1.0)
+            @test only(F.schur).active
+            @test (only(F.schur).degree > 0) == use_pencil
+            @test bwd(100I + J, F \ b, b) < 1.0e-14
+        end
+    end
+    # More solves amortize the direct factorization on the same mesh.
+    J = [-E E; mesh (mesh - 2E)]
+    F = lhl(J; solves_per_shift = 32)
+    lhl_shift!(F, 100.0, 1.0)
+    @test only(F.schur).active && only(F.schur).degree < 0
+    @test bwd(100I + J, F \ b, b) < 1.0e-14
+end
+
+@testset "low fill across stored-link and probe boundaries" begin
+    for (n, links, bidirectional, value, σ) in (
+            (576, 24, false, 0.0, 500.0), (576, 25, false, 0.0, 500.0),
+            (576, 25, false, 0.5, 550.0), (576, 48, false, 0.5, 550.0),
+            (2304, 1, true, 0.0, 44.0), (2304, 49, true, 0.5, 44.0),
+        )
+        E = sparse(1.0I, n, n)
+        C = E[:, circshift(1:n, 1)]
+        bidirectional && (C = C + C')
+        for i in 1:links
+            C[i, i + 3] = 0.5
+            C[i, i + 3] = value
+        end
+        @test nnz(C) == (bidirectional ? 2n : n) + links
+        J = [-E E; C (C - 2E)]
+        b = sin.(1.0:2n)
+        F = lhl(J)
+        for shift in (σ, σ + 10)
+            lhl_shift!(F, shift, 1.0)
+            S = only(F.schur)
+            @test isnothing(S) || (S.active && S.degree < 0)
+            @test bwd(shift * I + J, F \ b, b) < 1.0e-14
+        end
+    end
+end
+
+@testset "quadratic pencil for paired sparse shifts" begin
+    # Unequal D and B distinguish column scaling from row scaling.
+    m = 24
+    n = m^2
+    rng = MersenneTwister(63)
+    E = sparse(1.0I, n, n)
+    P = sparse(1.0I, m, m)
+    H = spdiagm(1 => ones(m - 1), -1 => ones(m - 1))
+    C = kron(P, H) + kron(H, P)
+    D = spdiagm(0 => rand(rng, n))
+    B = spdiagm(0 => 1 .+ rand(rng, n))
+    J = [D B; (C - 2E) (C - E)]
+    perm = randperm(rng, 2n)
+    A = SparseMatrixCSC{Float64, Int32}(J[perm, perm])
+    b = randn(rng, 2n, 3)
+    F = lhl(A; solves_per_shift = 1)
+    ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
+    G = ext.SparseLHLFactorization(F; shift = ComplexF64)
+    @test F.schur[1].pencil === G.schur[1].pencil
+    @test F.schur[1].work !== G.schur[1].work
+    for σ in (-100.0, -4.0, -100.0)
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F) && F.schur[1].active && !lhl_chain_active(F)
+        @test (F.schur[1].degree >= 0) == (σ == -100.0)
+        W = σ * I + A
+        @test F \ b ≈ W \ b rtol = 1.0e-13
+        @test bwd(W, F \ b[:, 1], b[:, 1]) < 1.0e-14
+    end
+    lhl_shift!(G, 1 + 2im, -0.02im)
+    @test G.schur[1].degree > 0
+    @test G \ b ≈ ((1 + 2im) * I - 0.02im * A) \ b rtol = 1.0e-13
+    @test F \ b ≈ (A - 100I) \ b rtol = 1.0e-13
+    @test !isassigned(F.lu, 1) && !isassigned(G.lu, 1)
+    # Refresh the shared coefficients via the sibling, keeping the shift.
+    nonzeros(A) .*= 0.5
+    lhl!(G, A)
+    lhl_shift!(F, -100.0, 1.0)
+    @test F.schur[1].degree > 0
+    @test F \ b ≈ (A - 100I) \ b rtol = 1.0e-13
+
+    # A product R*B can underflow even though the scaled contribution
+    # z²*R*B is order one. This shift must use direct elimination.
+    A = 1.0e-200 * [spzeros(n, n) E; (C - 2E) (0.0C)]
+    F = lhl(A; solves_per_shift = 1)
+    lhl_shift!(F, 1.0e-200, 1.0)
+    @test F.schur[1].degree < 0 && issuccess(F)
+    @test (1.0e-200I + A) * (F \ b) ≈ b
+end
+
+@testset "SchurKLU on paired LHL blocks" begin
+    n = 13
+    E = sparse(1.0I, n, n)
+    P = E[:, circshift(1:n, 1)]
+    C = P + 0.125P'
+    J = [spzeros(n, n) E; C (1.2E - 0.001C)]
+    F = lhl(J; lhl_max = 24)
+    @test F.schur[1].direct isa PureKLU.SchurKLU
+    b = sin.(1.0:2n)
+    for σ in (2.0, 0.1)
+        lhl_shift!(F, σ, 1.0)
+        W = σ * I + J
+        @test issuccess(F)
+        @test norm(W * (F \ b) - b) / norm(b) < 1.0e-10
+        @test W * (F \ [b 2b]) ≈ [b 2b]
+    end
+    for scale in (0, 2)
+        J = [spzeros(n, n) 49E; 49E 0.001 * (E + C)]
+        J[n + 1, n + 1] = J[n + 1, n + 2] = J[n + 1, 2n] = 0.0
+        F = lhl(J; lu_scale = scale, lhl_max = 24)
+        for σ in (49.0, 50.0, 49.0)
+            lhl_shift!(F, σ, 1.0)
+            if σ == 49.0
+                @test !F.schur[1].active && !issuccess(F)
+            else
+                @test issuccess(F) && (σ * I + J) * (F \ b) ≈ b
+            end
+        end
+    end
+end
+
+@testset "paired graphs still compare sparse fill with dense reduction" begin
+    n = 512
+    E = sparse(1.0I, n, n)
+    C = E[:, circshift(1:n, -1)]
+    A = sprandn(MersenneTwister(118), n, n, 20 / n)
+    J = [spzeros(n, n) E; (C - 2E) (0.01A - E)]
+    F = lhl(J)
+    @test isempty(F.schur) && F.sym.nbig == 1
+    lhl_shift!(F, 2.0, -0.5)
+    b = sin.(1.0:2n)
+    @test (2I - 0.5J) * (F \ b) ≈ b
+end
+
+@testset "independent Schur solves in a block triangular system" begin
+    n = 24
+    E = sparse(1.0I, n, n)
+    P = E[:, circshift(1:n, 1)]
+    C = P + 0.125P'
+    A = [-E E; C (C - 2E)]
+    B = [E E; C (C - 2E)]
+    J = [A sparse(1.0I, 2n, 2n); spzeros(2n, 2n) B]
+    rng = MersenneTwister(510)
+    p = randperm(rng, 4n)
+    J = J[p, p]
+    b = randn(rng, 4n, 3)
+    F = lhl(J; lhl_max = 24)
+    @test F.sym.nlu == 2 && all(!isnothing, F.schur)
+    @test F.schur[1].direct !== F.schur[2].direct
+    for (σ, active) in ((100.0, 2), (1.0, 1), (4.0, 2))
+        lhl_shift!(F, σ, 1.0)
+        @test issuccess(F) && count(C -> C.active, F.schur) == active
+        W = σ * I + J
+        @test W * (F \ b) ≈ b
+        @test W * (F \ b[:, 1]) ≈ b[:, 1]
+    end
+end
+
+_shift_bytes(F, σ) = @allocated lhl_shift!(F, σ, one(σ))
+
+@testset "preallocated first shifts and strict pivot retry" begin
+    # Consecutive side lengths keep the adjacency nonsingular at σ = 1.
+    m = 16
+    n = m * (m + 1)
+    E = sparse(1.0I, n, n)
+    H(d) = spdiagm(1 => ones(d - 1), -1 => ones(d - 1))
+    C = kron(sparse(1.0I, m, m), H(m + 1)) + kron(H(m), sparse(1.0I, m + 1, m + 1))
+    J = [-E E; C (C - 2E)]
+    # Separate blocks are eligible for Schur elimination instead of the chain solver.
+    A = blockdiag(J, J)
+    b = sin.(1.0:size(A, 1))
+    for T in (Float64, ComplexF64), scale in 0:2
+        opts = (; shift = T, lu_scale = scale, lu_fully_preallocated = true, lhl_max = 24, solves_per_shift = 1)
+        for (s, active, pencil) in ((100.0, true, true), (3.0, true, false), (1.0, false, false))
+            σ = T(s)
+            _shift_bytes(lhl(A; opts...), σ)
+            F = lhl(A; opts...)
+            @test _shift_bytes(F, σ) == 0
+            @test all(c -> c.active == active, F.schur)
+            active && @test all(c -> (c.degree >= 0) == pencil, F.schur)
+            @test (σ * I + A) * (F \ b) ≈ b
+        end
+    end
+    n = 24
+    E = sparse(1.0I, n, n)
+    P = E[:, circshift(1:n, 1)]
+    J = [-E E; P (P - 2E)]
+    J[1, 2] = 0.1
+    _shift_bytes(lhl(J; lu_fully_preallocated = true), 1.55)
+    F = lhl(J; lu_fully_preallocated = true)
+    @test _shift_bytes(F, 1.55) == 0
+    @test only(F.lu).common.tol == 0.001
+    @test !only(F.lufactored)
+end
+
+@testset "simultaneous lazy Schur fallbacks" begin
+    n, blocks = 64, 320
+    E = sparse(1.0I, n, n)
+    P = E[:, circshift(1:n, 1)]
+    C = P + 0.125P'
+    J = kron(sparse(1.0I, blocks, blocks), [-E E; C (C - 2E)])
+    F = lhl(J; thread = true, lhl_max = 24)
+    if Threads.nthreads() > 1
+        @test !isempty(F.shift_chunks) && !isempty(F.reduce_chunks)
+    end
+    ext = Base.get_extension(LHLFactorization, :LHLFactorizationSparseExt)
+    G = ext.SparseLHLFactorization(F; shift = ComplexF64)
+    A = 0.5J
+    A0 = copy(A)
+    lhl!(G, A)
+    S = lhl(A; lhl_max = 24)
+    b = sin.(1.0:size(J, 1))
+    original = copy(b)
+    @test all(i -> !isassigned(F.lu, i), eachindex(F.lu))
+    for (σ, active) in ((0.5, false), (2.0, true))
+        lhl_shift!(F, σ, 1.0)
+        lhl_shift!(S, σ, 1.0)
+        @test issuccess(F) && all(c -> c.active == active, F.schur)
+        @test length(unique(objectid, F.lu)) == blocks
+        x = F \ b
+        @test x == S \ b
+        @test (σ * I + A) * x ≈ b
+    end
+    @test A == A0 && b == original
 end

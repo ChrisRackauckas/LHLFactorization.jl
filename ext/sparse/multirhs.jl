@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # Multi-right-hand-side solves and refinement.
 #
-# A right-hand side of another element type (a `Complex{TG}`, a `ForwardDiff.Dual`, a matrix)
+# A right-hand side of another element type (a `Complex{TG}`, for example)
 # decomposes into `m` channels of the solve type `TG` (see `_channels` in numeric.jl).  The
 # single-vector `_ldiv_same!` streams every block's `L` / `Gᵀ` (dense) or `L`/`U` (LU) once
 # per channel; here one block-major pass over the block triangular form solves all `m`
@@ -573,7 +573,7 @@ function _ldiv_multi_perm!(P::Matrix{TG}, F::SparseLHLFactorization{T, TG}, m::I
         if sym.kind[k] == KIND_LU
             k1 = sym.R[k]
             k2 = sym.R[k + 1] - 1
-            PureKLU.solve!(F.lu[sym.kidx[k]], view(P, k1:k2, 1:m); check = false)
+            _lu_solve!(F, sym.kidx[k], view(P, k1:k2, 1:m))
             if k > 1 && sym.offp[k2 + 1] > sym.offp[k1]
                 _offscatter_all!(P, n, m, k1, k2, F.τ, sym.offp, sym.offi, F.offx)
             end
